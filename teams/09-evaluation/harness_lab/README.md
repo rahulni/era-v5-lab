@@ -91,9 +91,10 @@ TSAI's rule for the final dictionary (indic3, V = 1,287,967; G3, 6 Dec 15:33; fi
 read a plain byte table (`byte_table_lengths.u8`, `byte_table_bytes.bin`, `byte_table_offsets.u32`, and
 `byte_table.sha256` with "rows V" and the three hashes). `tokenizer.json` holds only the 1,202,479 distinct strings; the
 85,488 ids that repeat an earlier row's bytes are in `duplicate_rows.tsv` (`id`, `first_id_with_same_bytes`), four
-forced rows among them (`<EMAIL>`, `<NAME>`, `" <EMAIL>"`, `" <NAME>"`). The other eight forced rows are added tokens
-with a plain space. Team 5's `week2/artifacts.py` `Artifacts` needs an npz and a `tokenizer.json` entry for every id, so
-it stops on these files.
+forced rows among them (`<EMAIL>`, `<NAME>`, `" <EMAIL>"`, `" <NAME>"`). Every other row, the other eight forced rows
+included, is a vocab piece at its own id in the byte-level alphabet (`Ġ<PHONE>`), with no added token (TSAI, G3 6 Dec
+19:22; #1510 head `d41713dc`, form A). Team 5's `week2/artifacts.py` `Artifacts` needs an npz and a `tokenizer.json`
+entry for every id, so it stops on these files.
 
 `PlainTableArtifacts` reads them and gives the fields Team 5's `Artifacts` gives (`bytes` [V, pos_dim] uint8,
 `lengths` int16, `pos_dim`, `tokenizer`, `tokenizer_sha`, `normalize_input`, BOS/PAD/EOS ids, `encode()`,
@@ -108,9 +109,10 @@ file and the first id that fails:
   text is its bytes, so `Ġ<PHONE>` stored as an added token stops the load).
 
 Ids come from the JSON, never from the Hugging Face tokenizer object: `tokenizers` gives an added token that is not in
-the vocab the next free number after the vocab, not its JSON id. In indic3 that is the eight added-only forced rows
-(`<PHONE>` 1,131,073 becomes 1,202,471 in HF). The loader lists them (`hf_id_mismatches`) and `encode()` refuses text
-while there are any; score production-encoded shards. Nothing of the dictionary is fixed in the code: V, `pos_dim` and the
+the vocab the next free number after the vocab, not its JSON id. That is why form A has no added forced rows (in the old
+form `<PHONE>` 1,131,073 became 1,202,471 in HF); in form A the HF ids equal the JSON's. A file in the old form still
+loads: the loader lists those tokens (`hf_id_mismatches`) and `encode()` refuses text; score production-encoded shards.
+Nothing of the dictionary is fixed in the code: V, `pos_dim` and the
 tokenizer sha256 are given (TSAI 6 Dec 15:51).
 
 ```bash
@@ -120,7 +122,7 @@ python -m pytest -q teams/09-evaluation/harness_lab/tests/test_plain_byte_table.
 ```
 
 `val_bpb.py --byte-table <folder>` uses it first (`../val_bpb/README.md`). On a full-size stand-in in indic3's layout
-(1,287,967 rows, 85,488 repeats with the four forced ones at their real ids) it loads in about 10 s, 0.8 GiB peak, on a
+(1,287,967 rows, 85,488 repeats with the four forced ones at their real ids) it loads in about 4 s, 0.8 GiB peak, on a
 CPU machine (`../val_bpb/logs/plain_table_cpu.log`). Next: the other tools that load through Team 5's `Artifacts`
 (`eval_watcher.py`, `run_lab_ckpt.py`, `minibench_lab.py`, `lm_eval_lab.py`, `verify_bpb_scorer.py`, the in-run eval
 factory, the step-0 hash) move to it.

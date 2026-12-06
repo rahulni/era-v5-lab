@@ -85,9 +85,11 @@ files, so pass it until the release layout is known. The model config must have 
 The outputs record `byte_table_format` (`plain` or `npz`), the sha256 of `byte_table.sha256` as `byte_table_sha256`,
 and `duplicate_rows_sha256`; an npz run writes the same values as before, plus `byte_table_format: npz` and the two duplicate fields empty (null).
 Use `--shards`:
-the Hugging Face tokenizer gives indic3's 8 added-only forced rows other ids than the JSON's, so the text modes stop.
+the Hugging Face tokenizer never gives a forced id (form A, TSAI G3 6 Dec 19:22: forced rows are vocab pieces with no
+merges), and a pack where it reaches no dictionary id stops.
 Tests: `tests/test_val_bpb_plain_table.py` (10, CPU, about 30 s): p1536 as a plain folder scores the same numbers as
-its npz in shard and text mode; a small dictionary in indic3's form scores the repeated forced ids from shards; Team 5's
+its npz in shard and text mode; a small dictionary in indic3's form scores the repeated forced ids from shards, and in
+text mode scores the packs where HF reaches a learned piece and stops on the one where it does not; Team 5's
 `Artifacts` stops on it; bad input stops the run. Log: `logs/plain_table_cpu.log`.
 
 Add `--repo <lab checkout>` when the scripts run from outside the repo. `--random-init` (instead of `--checkpoint`)
