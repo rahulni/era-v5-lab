@@ -68,6 +68,28 @@ python $S/val_bpb.py --jsonl teams/05-architecture/heldout_v1/data/heldout_v1.js
   --weights-sha256 <final_model_sha256> --device <the trainer's device> --out out_reference
 ```
 
+**The final dictionary's files (indic3, a plain byte table).** TSAI's rule (G3, 6 Dec 15:33): the byte table is three
+plain files plus `byte_table.sha256`, and `tokenizer.json` holds only the distinct strings; the ids that repeat an
+earlier row are in `duplicate_rows.tsv`. Team 5's `Artifacts` needs an npz and an entry for every id, so it stops on
+these files. Give `--byte-table` the folder instead of an npz, and `val_bpb.py` reads it with
+`../harness_lab/plain_byte_table.py` (same checks, same fields):
+
+```bash
+python $S/val_bpb.py --shards <production-encoded shards> --model-config manifest.json --tokenizer tokenizer.json \
+  --tokenizer-sha256 <its sha256> --byte-table <byte table folder> --duplicate-rows <duplicate_rows.tsv> \
+  --checkpoint <checkpoint.pt> --weights-sha256 <final_model_sha256> --device cuda --out out_shards
+```
+
+`--duplicate-rows` defaults to the file in the byte table folder; in #1510 it is in `docs/`, apart from the three table
+files, so pass it until the release layout is known. The model config must have `ke_max_pos` (the table's row width).
+The outputs record `byte_table_format` (`plain` or `npz`), the sha256 of `byte_table.sha256` as `byte_table_sha256`,
+and `duplicate_rows_sha256`; an npz run writes the same values as before, plus `byte_table_format: npz` and the two duplicate fields empty (null).
+Use `--shards`:
+the Hugging Face tokenizer gives indic3's 8 added-only forced rows other ids than the JSON's, so the text modes stop.
+Tests: `tests/test_val_bpb_plain_table.py` (10, CPU, about 30 s): p1536 as a plain folder scores the same numbers as
+its npz in shard and text mode; a small dictionary in indic3's form scores the repeated forced ids from shards; Team 5's
+`Artifacts` stops on it; bad input stops the run. Log: `logs/plain_table_cpu.log`.
+
 Add `--repo <lab checkout>` when the scripts run from outside the repo. `--random-init` (instead of `--checkpoint`)
 and `--max-docs-per-pack N` are for plumbing tests only; their bits per byte mean nothing and the outputs say so.
 On CUDA the scorer runs under bf16 autocast, as `train_week2.py` does; on CPU in float32. The link table holds signed
