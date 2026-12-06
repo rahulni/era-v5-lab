@@ -1,27 +1,33 @@
 # The final dictionary's plain byte table and duplicate_rows.tsv, read by harness_lab/plain_byte_table.py and used by
-# val_bpb.py --byte-table <folder>. Sun 6 Dec 2026, IST, a CPU machine. Lab main a410cb78 plus this branch.
+# val_bpb.py --byte-table <folder>. Sun 6 Dec 2026, IST, a CPU machine. Lab main 0b72b61b plus this branch.
 # TSAI's rule (G3, 6 Dec 15:33; files in #1510): the head reads a plain byte table (byte_table_lengths.u8,
 # byte_table_bytes.bin, byte_table_offsets.u32, byte_table.sha256); tokenizer.json holds only the distinct strings; the
 # ids that repeat an earlier row are in duplicate_rows.tsv (id, first_id_with_same_bytes), four forced rows among them
-# (<EMAIL>, <NAME>, " <EMAIL>", " <NAME>"); the other eight forced rows are added tokens with a plain space.
-# The real files come after the licence check, so the inputs here are synthetic, written by #1510's export rule.
+# (<EMAIL>, <NAME>, " <EMAIL>", " <NAME>"). Changed G3 19:22 (#1510 head d41713dc, form A): every other row, the other
+# eight forced rows included, is a vocab piece at its own id in the byte-level alphabet ("Ġ<PHONE>"), no added token.
+# The real files come after the licence check, so the inputs here are synthetic, written by #1510's export rule (form A).
 
-## 1. How HF tokenizers numbers an added token that is not in the vocab (tokenizers 0.23.3)
+## 1. How HF tokenizers numbers an added token that is not in the vocab (tokenizers 0.23.3; the finding behind form A)
 # A tokenizer.json with 7 vocab pieces (ids 0-5 and 7) and added tokens <PHONE> at id 9 and " <PHONE>" at id 10:
 #   token_to_id("<PHONE>") = 7, token_to_id(" <PHONE>") = 8, id_to_token(9) = None
 #   encode("ab<PHONE> <PHONE>abc") = [5, 7, 8, 7]: <PHONE> and the piece "abc" both come out as 7
-# The k-th added token without a vocab entry gets len(vocab) + k, not its JSON id. In indic3 those are the 8 forced rows
-# that are only added tokens. So the loader takes every id from the JSON, lists the 8 (hf_id_mismatches) and encode()
-# refuses text while there are any; val_bpb.py scores production-encoded shards (--shards).
+# The k-th added token without a vocab entry gets len(vocab) + k, not its JSON id. In the old form (15:33) those were the
+# 8 forced rows that were only added tokens (<PHONE> 1,131,073 became 1,202,471); form A writes them as vocab pieces, so
+# the HF ids equal the JSON's. A file in the old form still loads: the loader lists such tokens (hf_id_mismatches) and
+# encode() refuses text.
+# Form A with p1536's ignore_merges: HF gives a word that is a whole learned piece that piece's id (" monsoon" 131,072 in
+# a p1536 + form A stand-in), and never a forced id (the pre-tokenizer splits "<", "PHONE", ">"). So val_bpb.py's text
+# modes score a pack where HF reaches a learned piece and stop on a pack where it reaches none; forced ids are scored
+# only from production-encoded shards (--shards).
 
 ## 2. Tests (python -m pytest -v teams/09-evaluation/harness_lab/tests/test_plain_byte_table.py
 ##    teams/09-evaluation/val_bpb/tests/test_val_bpb_plain_table.py)
 harness_lab/tests/test_plain_byte_table.py::test_every_row_including_the_repeated_ones_has_its_bytes PASSED
-harness_lab/tests/test_plain_byte_table.py::test_four_forced_rows_are_repeats_and_the_other_eight_plain_space_added_tokens PASSED
+harness_lab/tests/test_plain_byte_table.py::test_four_forced_rows_are_repeats_and_the_other_eight_vocab_pieces_at_their_own_ids PASSED
 harness_lab/tests/test_plain_byte_table.py::test_fields_match_team5_artifacts PASSED
 harness_lab/tests/test_plain_byte_table.py::test_no_layout_value_is_fixed_in_the_loader PASSED
 harness_lab/tests/test_plain_byte_table.py::test_duplicate_list_elsewhere_is_given_by_path PASSED
-harness_lab/tests/test_plain_byte_table.py::test_hf_numbers_the_added_only_forced_rows_differently_so_encode_refuses PASSED
+harness_lab/tests/test_plain_byte_table.py::test_old_added_token_form_is_renumbered_by_hf_so_encode_refuses PASSED
 harness_lab/tests/test_plain_byte_table.py::test_encode_rebuilds_the_text_when_hf_agrees PASSED
 harness_lab/tests/test_plain_byte_table.py::test_rows_equal_team5_raw_token_bytes_on_the_renumbered_spec PASSED
 harness_lab/tests/test_plain_byte_table.py::test_bad_input_stops_and_names_the_id[a forced repeat listed twice] PASSED
@@ -52,22 +58,23 @@ val_bpb/tests/test_val_bpb_plain_table.py::test_p1536_plain_table_scores_the_sam
 val_bpb/tests/test_val_bpb_plain_table.py::test_the_dictionary_has_indic3s_four_repeated_forced_rows PASSED
 val_bpb/tests/test_val_bpb_plain_table.py::test_shards_score_the_repeated_forced_ids_over_the_stored_bytes PASSED
 val_bpb/tests/test_val_bpb_plain_table.py::test_team5_artifacts_stops_on_the_same_dictionary PASSED
-val_bpb/tests/test_val_bpb_plain_table.py::test_text_mode_refuses_when_hf_renumbers_the_added_forced_rows PASSED
+val_bpb/tests/test_val_bpb_plain_table.py::test_text_mode_scores_with_hf_ids_that_equal_the_json PASSED
 val_bpb/tests/test_val_bpb_plain_table.py::test_a_bad_duplicate_list_stops_the_run PASSED
 val_bpb/tests/test_val_bpb_plain_table.py::test_the_duplicate_list_can_be_given_from_another_folder PASSED
 val_bpb/tests/test_val_bpb_plain_table.py::test_a_plain_table_needs_ke_max_pos_and_duplicate_rows_needs_a_folder PASSED
-40 passed in 37.25s
+40 passed in 14.27s
 
-## 3. Full-size stand-in in indic3's layout, loaded in a fresh process
+## 3. Full-size stand-in in indic3's layout, form A, loaded in a fresh process
 # p1536's 131,072 rows, 1,000,000 learned rows, the 12 forced rows at 1,131,072-1,131,083, 156,883 extra rows:
 # V = 1,287,967. 75,185 learned and 10,299 extra rows repeat an earlier row, and the four forced rows repeat learned ids
-# 915243, 432763, 511208, 431678 as in indic3: 85,488 repeats in all. Written by #1510's export rule.
-stand-in written in 9 s: V 1,287,967, repeats 85,488 (forced [(1131072, 915243), (1131075, 432763), (1131078, 511208), (1131081, 431678)]), tokenizer.json 27.9 MiB, byte table 18.8 MiB
-load: 10.1 s best of 3 (10.1, 11.1, 12.3); peak working set of this process (Python, numpy, tokenizers and four loads) 803 MiB
-loaded: 1,287,967 rows, 1,202,479 ids in tokenizer.json, 85,488 listed; HF ids that differ from the JSON: 8; first [(1131073, '<PHONE>', 1202471), (1131074, '<ADDRESS>', 1202472)]
+# 915243, 432763, 511208, 431678 as in indic3: 85,488 repeats in all. Written by #1510's export rule (form A).
+stand-in written in 3 s: V 1,287,967, repeats 85,488 (forced [(1131072, 915243), (1131075, 432763), (1131078, 511208), (1131081, 431678)]), tokenizer.json 27.9 MiB, byte table 18.8 MiB
+load: 3.9 s best of 3 (3.9, 4.0, 4.0); peak working set of this process (Python, numpy, tokenizers and four loads) 802 MiB
+loaded: 1,287,967 rows, 1,202,479 ids in tokenizer.json, 85,488 listed; HF ids that differ from the JSON: 0
+forced rows, HF token_to_id of their vocab piece (a repeat gives its first id, as in duplicate_rows.tsv): [(1131072, 915243), (1131073, 1131073), (1131074, 1131074), (1131075, 432763), (1131076, 1131076), (1131077, 1131077), (1131078, 511208), (1131079, 1131079), (1131080, 1131080), (1131081, 431678), (1131082, 1131082), (1131083, 1131083)]
 
 ## 4. Every harness_lab and val_bpb test (python -m pytest -q teams/09-evaluation/harness_lab/tests
 ##    teams/09-evaluation/val_bpb/tests)
 FAILED harness_lab/tests/test_eval_watcher.py::test_load_over_http_sends_rows_with_the_eval_mini_columns
-1 failed, 308 passed, 14 skipped, 40 warnings in 399.92s (0:06:39)
-# The one failure fails the same way on main a410cb78 without this branch (an eval_watcher HTTP test that compares the ClickHouse statements); this branch does not touch eval_watcher.py or its test.
+1 failed, 309 passed, 14 skipped, 40 warnings in 227.50s (0:03:47)
+# The one failure fails the same way on main 0b72b61b without this branch (an eval_watcher HTTP test that compares the ClickHouse statements); this branch does not touch eval_watcher.py or its test.
