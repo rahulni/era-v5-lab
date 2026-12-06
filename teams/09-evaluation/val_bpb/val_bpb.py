@@ -46,6 +46,10 @@ Examples (Git Bash, from a folder next to a lab checkout):
   # 4. validation shards (Team 1's B4 format): same table as --packs, from the shards' tokens
   python val_bpb.py --shards b4-validation-test-pack-2 ... --out out_shards
 
+--byte-table takes Team 4's npz (p1536, read by Team 5's Artifacts) or a folder with a plain byte table (the final
+dictionary, TSAI G3 6 Dec 15:33: lengths, bytes, offsets and byte_table.sha256, with duplicate_rows.tsv beside it or given
+by --duplicate-rows), read by ../harness_lab/plain_byte_table.py with the same checks and fields.
+
 Writes <out>/val_bpb.json (every number, with the hashes and settings) and <out>/val_bpb.md (the tables).
 On CUDA it scores under bf16 autocast, as train_week2.py does; on CPU in float32.
 """
@@ -54,6 +58,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import json
 import math
@@ -77,6 +82,7 @@ LIMIT_ALL, LIMIT_GROUP = 0.001, 0.002  # reference check: pooled and per group (
 GROUPS = (("three-group mean", "val/three_group_bpb"), ("english", "val/groups/english_bpb"),
           ("code", "val/groups/code_bpb"), ("indic mean", "val/groups/indic_mean_bpb"))
 HARNESS05 = "teams/05-architecture/harness"
+PLAIN_TABLE = Path(__file__).resolve().parents[1] / "harness_lab" / "plain_byte_table.py"  # Team 9's, beside this script
 
 
 def sha256_file(path: Path) -> str:
@@ -143,7 +149,29 @@ def load_model_config(path: Path) -> dict:
     return doc["config"]["model"] if "config" in doc else doc.get("model", doc)
 
 
+def plain_table_module():
+    """harness_lab/plain_byte_table.py, loaded by its path: nothing is added to sys.path, so no module of that folder can
+    shadow Team 5's week2 package."""
+    name = "team9_plain_byte_table"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, PLAIN_TABLE)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
 def load_artifacts(t5: Team5, a, m: dict):
+    if Path(a.byte_table).is_dir():
+        if "ke_max_pos" not in m:
+            sys.exit("a plain byte table needs the model config's ke_max_pos (the width of the head's byte rows)")
+        plain = plain_table_module()
+        try:
+            return plain.PlainTableArtifacts(a.tokenizer, a.byte_table, expected_tokenizer_sha=a.tokenizer_sha256,
+                                             expected_vocab=m["vocab_size"], pos_dim=m["ke_max_pos"],
+                                             duplicates_path=getattr(a, "duplicate_rows", None))
+        except plain.PlainTableError as e:
+            sys.exit(f"plain byte table: {e}")
     return t5.Artifacts(a.tokenizer, a.byte_table, expected_tokenizer_sha=a.tokenizer_sha256,
                         expected_vocab=m["vocab_size"])
 
@@ -639,7 +667,10 @@ def parse(argv=None):
     ap.add_argument("--model-config", type=Path, required=True, help="the run's manifest.json (its config.model)")
     ap.add_argument("--tokenizer", type=Path, required=True, help="frozen p1536 tokenizer.json")
     ap.add_argument("--tokenizer-sha256", default=P1536_SHA256)
-    ap.add_argument("--byte-table", type=Path, help=f"default: <repo>/{BYTE_TABLE}")
+    ap.add_argument("--byte-table", type=Path, help=f"Team 4's npz, or a folder with a plain byte table (the final "
+                    f"dictionary); default: <repo>/{BYTE_TABLE}")
+    ap.add_argument("--duplicate-rows", type=Path, help="a plain byte table's duplicate_rows.tsv (default: the one in the "
+                    "--byte-table folder)")
     ap.add_argument("--pack-table", type=Path, help=f"default: <repo>/{PACK_TABLE}")
     w = ap.add_mutually_exclusive_group(required=True)
     w.add_argument("--checkpoint", type=Path, help="train_week2.py checkpoint.pt (state['model'] is loaded strictly)")
@@ -663,6 +694,8 @@ def parse(argv=None):
         ap.error("--reference-metrics compares with a trainer's held-out log, which uses the lab rule: drop --rule or use --rule lab")
     a.repo = find_repo(a.repo)
     a.byte_table = a.byte_table or a.repo / BYTE_TABLE
+    if a.duplicate_rows and not a.byte_table.is_dir():
+        ap.error("--duplicate-rows goes with a plain byte table folder, not an npz")
     a.pack_table = a.pack_table or a.repo / PACK_TABLE
     return a
 
@@ -681,6 +714,7 @@ def main(argv=None) -> int:
         sys.exit(f"{a.model_config.name}: a kas_v2 model of {vocab:,} ids needs the run's unigram counts for that "
                  "vocabulary: set model.kas_prior (path, sha256, tokenizer_sha256)")
     art = load_artifacts(t5, a, m)
+    plain = a.byte_table.is_dir()
     if len(art.lengths) != vocab:
         sys.exit(f"the byte table has {len(art.lengths):,} rows, the model config's vocab_size is {vocab}")
     model, weights = build_model(t5, m, art, a)
@@ -700,7 +734,12 @@ def main(argv=None) -> int:
             "rule": a.rule,
             "segmentation": f"bpb@tokwin ({seq_len}-token windows)",
             "tokenizer": shown(a.tokenizer, a.repo), "tokenizer_sha256": art.tokenizer_sha,
-            "byte_table": shown(a.byte_table, a.repo), "byte_table_sha256": sha256_file(a.byte_table),
+            "byte_table": shown(a.byte_table, a.repo),
+            # npz: the file's sha256, as before; plain folder: the sha256 of its byte_table.sha256 (the 3 files and V)
+            "byte_table_sha256": art.table_file_sha if plain else sha256_file(a.byte_table),
+            "byte_table_format": "plain" if plain else "npz",
+            "duplicate_rows": art.duplicates_name if plain else None,
+            "duplicate_rows_sha256": art.duplicates_sha if plain else None,
             "model_config": shown(a.model_config, a.repo), "model_config_sha256": sha256_file(a.model_config),
             "pack_table_sha256": sha256_file(a.pack_table) if (a.packs or a.shards) else None,
             "input": shown(a.packs or a.shards or a.jsonl, a.repo), "sources": shown(a.sources, a.repo),
