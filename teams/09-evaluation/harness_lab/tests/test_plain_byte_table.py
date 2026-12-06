@@ -2,12 +2,14 @@
 
     pytest teams/09-evaluation/harness_lab/tests/test_plain_byte_table.py -q
 
-A small dictionary stands in for indic3, written by the same rule as TSAI's export scripts (#1510,
-package/export_byte_table.py and export_tokenizer_json.py): a byte-level base with BOS, PAD and EOS, learned units, the 12
-forced rows, then extra rows. Some rows repeat an earlier row's bytes, among them four forced rows, as in indic3: <EMAIL>
-and <NAME> repeat learned units, and so do " <EMAIL>" and " <NAME>". A repeated row has no tokenizer.json entry and is
-listed in duplicate_rows.tsv; the other 8 forced rows are added tokens with a plain space. CPU only, no repo file needed
-(the Team 5 comparison is skipped without a lab checkout).
+A small dictionary stands in for indic3, written by the same rule as TSAI's export scripts (#1510 head d41713dc,
+package/export_byte_table.py and export_tokenizer_json.py, form A): a byte-level base with BOS, PAD and EOS, learned
+units, the 12 forced rows, then extra rows. Some rows repeat an earlier row's bytes, among them four forced rows, as in
+indic3: <EMAIL> and <NAME> repeat learned units, and so do " <EMAIL>" and " <NAME>". A repeated row has no
+tokenizer.json entry and is listed in duplicate_rows.tsv. Every other row above the base, the other 8 forced rows
+included, is a vocab piece at its own id in the byte-level alphabet ("Ġ<PHONE>"), no added token (TSAI, G3 6 Dec
+19:22). One test keeps the old form (forced rows as added tokens), which the HF tokenizer numbers differently. CPU only,
+no repo file needed (the Team 5 comparison is skipped without a lab checkout).
 """
 import hashlib
 import importlib.util
@@ -55,7 +57,8 @@ def piece(raw: bytes) -> str:
 
 
 def base():
-    """A byte-level base like p1536's: one piece per byte, then BOS, PAD, EOS as pieces and as special added tokens."""
+    """A byte-level base like p1536's: one piece per byte, then BOS, PAD, EOS as pieces and as special added tokens.
+    ignore_merges as in p1536: HF gives a word that is a whole vocab piece that piece's id."""
     rows = [bytes([b]) for b in range(256)] + [s.encode() for s in SPECIALS]
     vocab = {piece(bytes([b])): b for b in range(256)}
     added = []
@@ -68,7 +71,7 @@ def base():
             "post_processor": None,
             "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
             "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
-                      "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                      "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "ignore_merges": True,
                       "vocab": vocab, "merges": []}}
     return rows, spec
 
@@ -93,10 +96,10 @@ def reseal(d: Path, n: int | None = None):
     (d / pbt.SHA_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-def build(root: Path, learned=LEARNED, extra=EXTRA, forced_form="plain", normalizer=None):
-    """The dictionary in indic3's layout (base, learned, 12 forced, extra), exported by TSAI's rule. forced_form: "plain"
-    (added token " <PHONE>", the rule), "bytelevel-added" (added token "Ġ<PHONE>") or "space-piece" (a vocab piece with a
-    literal space)."""
+def build(root: Path, learned=LEARNED, extra=EXTRA, forced_form="piece", normalizer=None):
+    """The dictionary in indic3's layout (base, learned, 12 forced, extra), exported by TSAI's rule. forced_form:
+    "piece" (a vocab piece "Ġ<PHONE>" at its own id, the rule: form A), "plain-added" (added token " <PHONE>", the old
+    form), "bytelevel-added" (added token "Ġ<PHONE>") or "space-piece" (a vocab piece with a literal space)."""
     rows, spec = base()
     n_base = len(rows)
     forced_start = n_base + len(learned)
@@ -112,7 +115,7 @@ def build(root: Path, learned=LEARNED, extra=EXTRA, forced_form="plain", normali
     for i in range(n_base, len(rows)):
         if first[rows[i]] != i:
             continue
-        if forced_start <= i < forced_start + len(FORCED_ROWS):
+        if forced_form != "piece" and forced_start <= i < forced_start + len(FORCED_ROWS):
             content = rows[i].decode()
             if forced_form == "space-piece" and content.startswith(" "):
                 spec["model"]["vocab"][content] = i
@@ -159,7 +162,7 @@ def test_every_row_including_the_repeated_ones_has_its_bytes(dic):
     assert art.json_ids + len(art.duplicates) == len(rows)
 
 
-def test_four_forced_rows_are_repeats_and_the_other_eight_plain_space_added_tokens(dic):
+def test_four_forced_rows_are_repeats_and_the_other_eight_vocab_pieces_at_their_own_ids(dic):
     art = load(dic)
     forced = dic["forced"]
     repeated = {forced[r] for r in REPEATED_FORCED}
@@ -168,12 +171,15 @@ def test_four_forced_rows_are_repeats_and_the_other_eight_plain_space_added_toke
         i = forced[r]
         assert dic["rows"][art.duplicates[i]] == r  # the first id with the same bytes: a learned unit
         assert art.bytes[i, : art.lengths[i]].tobytes() == r
-    added = {t["id"]: t["content"] for t in dic["spec"]["added_tokens"]}
-    others = {i for r, i in forced.items() if r not in REPEATED_FORCED}
-    assert len(others) == 8 and others <= set(added) and not repeated & set(added)
-    for i in others:
-        if added[i].startswith(" "):
-            assert len(added[i].encode()) == art.lengths[i] and "Ġ" not in added[i]  # " <PHONE>" is 8 bytes
+    assert not set(forced.values()) & {t["id"] for t in dic["spec"]["added_tokens"]}  # no forced row is an added token
+    vocab = dic["spec"]["model"]["vocab"]
+    others = {r: i for r, i in forced.items() if r not in REPEATED_FORCED}
+    assert len(others) == 8
+    for r, i in others.items():
+        assert vocab[piece(r)] == i and art.tokenizer.token_to_id(piece(r)) == i  # HF agrees with the JSON
+        assert art.bytes[i, : art.lengths[i]].tobytes() == r
+    assert vocab["Ġ<PHONE>"] == forced[b" <PHONE>"] and art.lengths[forced[b" <PHONE>"]] == 8
+    assert art.hf_id_mismatches == []
 
 
 def test_fields_match_team5_artifacts(dic):
@@ -209,9 +215,12 @@ def test_duplicate_list_elsewhere_is_given_by_path(dic, tmp_path):
     assert load(dic, duplicates_path=docs / pbt.DUPLICATES_FILE).duplicates == dic["dups"]
 
 
-def test_hf_numbers_the_added_only_forced_rows_differently_so_encode_refuses(dic):
-    """tokenizers (0.23.3) gives the k-th added token that is not in the vocab the number len(vocab) + k, not its JSON id.
-    Here two of the 8 land on their own id by chance; in indic3 none does (len(vocab) 1,202,471, forced ids 1,131,07x)."""
+def test_old_added_token_form_is_renumbered_by_hf_so_encode_refuses(tmp_path):
+    """The old form (forced rows as added tokens with a plain space, before TSAI's 19:22 change). tokenizers (0.23.3)
+    gives the k-th added token that is not in the vocab the number len(vocab) + k, not its JSON id. Here two of the 8
+    land on their own id by chance; in indic3 none did (len(vocab) 1,202,471, forced ids 1,131,07x). The table rows
+    still load; only text encoding refuses."""
+    dic = build(tmp_path, forced_form="plain-added")
     art = load(dic)
     vocab = dic["spec"]["model"]["vocab"]
     added_only = [i for r, i in sorted(dic["forced"].items(), key=lambda x: x[1]) if r not in REPEATED_FORCED]
@@ -223,25 +232,16 @@ def test_hf_numbers_the_added_only_forced_rows_differently_so_encode_refuses(dic
         art.encode("hello <PHONE>")
 
 
-def test_encode_rebuilds_the_text_when_hf_agrees(tmp_path):
-    """Forced rows as vocab pieces only (no added-only token): HF ids are the JSON's and encode works as Team 5's."""
-    b = build(tmp_path, forced_form="space-piece")
-    spec = json.loads(b["tokenizer"].read_text(encoding="utf-8"))
-    for t in [t for t in spec["added_tokens"] if not t["special"]]:
-        spec["model"]["vocab"][piece(t["content"].encode())] = t["id"]
-        spec["added_tokens"].remove(t)
-    for r, i in b["forced"].items():  # the leading-space pieces were written with a literal space; byte-level them
-        if spec["model"]["vocab"].get(r.decode()) == i:
-            del spec["model"]["vocab"][r.decode()]
-        if i not in b["dups"]:
-            spec["model"]["vocab"][piece(r)] = i
-    b["tokenizer"].write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8", newline="\n")
-    b["sha"] = hashlib.sha256(b["tokenizer"].read_bytes()).hexdigest()
-    art = load(b)
+def test_encode_rebuilds_the_text_when_hf_agrees(dic):
+    """Form A: HF ids are the JSON's, so encode works as Team 5's. A whole word that is a learned piece comes out as
+    that id (ignore_merges); a placeholder is split by the pre-tokenizer, so HF never gives a forced id."""
+    art = load(dic)
     assert art.hf_id_mismatches == []
-    text = "hello world, नमस्ते"
+    text = "hello world <PHONE>, नमस्ते"
     ids = art.encode(text)
     assert b"".join(art.bytes[i, : art.lengths[i]].tobytes() for i in ids) == text.encode()
+    assert dic["rows"].index(b"hello") in ids
+    assert not set(ids) & set(dic["forced"].values())
 
 
 def test_rows_equal_team5_raw_token_bytes_on_the_renumbered_spec(dic):
@@ -378,8 +378,8 @@ def test_a_row_longer_than_pos_dim_stops(dic):
     ("space-piece", r"\(piece ' <PHONE>'\) has a non-ByteLevel character"),
 ], ids=["added token Ġ<PHONE>", "vocab piece with a literal space"])
 def test_a_leading_space_forced_row_in_the_wrong_form_stops(tmp_path, form, message):
-    """TSAI's rule: a leading-space forced row is an added token with a plain space. "Ġ<PHONE>" as an added token is read
-    literally (10 bytes), and a vocab piece with a literal space is not ByteLevel: both stop with the row's id."""
+    """TSAI's rule (form A): a leading-space forced row is the vocab piece "Ġ<PHONE>". "Ġ<PHONE>" as an added token is
+    read literally (10 bytes), and a vocab piece with a literal space is not ByteLevel: both stop with the row's id."""
     b = build(tmp_path, forced_form=form)
     with pytest.raises(pbt.PlainTableError, match=message):
         load(b)
@@ -391,7 +391,6 @@ def test_command_line_reports_pass_and_fail(dic, capsys):
     assert pbt.main(args) == 0
     out = capsys.readouterr().out
     assert out.startswith("PASS") and f"{len(dic['dups'])} in duplicate_rows.tsv" in out
-    i, content, hf = load(dic).hf_id_mismatches[0]
-    assert f"HF tokenizer ids that differ from the JSON's: 6 (first: {content!r} {i} -> {hf})" in out
+    assert "HF tokenizer ids that differ from the JSON's: 0\n" in out
     assert pbt.main(args[:-4] + ["--vocab-size", "7", "--pos-dim", str(POS)]) == 1
     assert capsys.readouterr().out.startswith("FAIL: byte_table.sha256: rows")

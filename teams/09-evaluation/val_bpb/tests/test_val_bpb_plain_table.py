@@ -3,11 +3,13 @@ harness_lab/plain_byte_table.py.
 
 1. No change for p1536: its npz table written as a plain table (no repeated rows) gives Team 5's fields and the same
    numbers as the npz, in shard and text mode.
-2. The final dictionary's form, small: p1536, then learned units, the 12 forced rows and extra rows, written by the rule of
-   TSAI's export scripts (#1510). Rows that repeat an earlier row are in duplicate_rows.tsv and not in tokenizer.json, four
-   forced rows among them (<EMAIL>, <NAME>, " <EMAIL>", " <NAME>", as in indic3); the other 8 forced rows are added tokens
-   with a plain space. Shards from a stand-in for the production encoder (forced strings first, then a greedy longest
-   match) score the repeated forced ids. Team 5's Artifacts stops on the same dictionary; bad input stops the run.
+2. The final dictionary's form, small: p1536, then learned units, the 12 forced rows and extra rows, written by the rule
+   of TSAI's export scripts (#1510 head d41713dc, form A). Rows that repeat an earlier row are in duplicate_rows.tsv and
+   not in tokenizer.json, four forced rows among them (<EMAIL>, <NAME>, " <EMAIL>", " <NAME>", as in indic3); every
+   other row, the other 8 forced rows included, is a vocab piece at its own id ("Ġ<PHONE>"), no added token (TSAI, G3 6
+   Dec 19:22). Shards from a stand-in for the production encoder (forced strings first, then a greedy longest match)
+   score the repeated forced ids; text mode scores with the HF tokenizer, whose ids now equal the file's. Team 5's
+   Artifacts stops on the same dictionary; bad input stops the run.
 
 Nothing in val_bpb.py, Team 5's code or the loader is patched. CPU only, about a minute.
 
@@ -68,9 +70,10 @@ def p1536_rows():
         return [b[i, : int(n[i])].tobytes() for i in range(len(n))]
 
 
-def export(folder: Path, rows, forced_start=None):
-    """TSAI's export rule (#1510): the plain table, and a tokenizer.json with p1536's entries plus one per new distinct row
-    above them (a byte-level piece; a forced row an added token with its plain text); repeats in duplicate_rows.tsv."""
+def export(folder: Path, rows):
+    """TSAI's export rule (#1510, form A): the plain table, and a tokenizer.json with p1536's entries plus one
+    byte-level vocab piece at its own id per new distinct row above them, forced rows included; repeats in
+    duplicate_rows.tsv."""
     import numpy as np
 
     folder.mkdir(parents=True)
@@ -102,11 +105,7 @@ def export(folder: Path, rows, forced_start=None):
     for i in range(base, len(rows)):
         if first[rows[i]] != i:
             continue
-        if forced_start is not None and forced_start <= i < forced_start + len(FORCED_ROWS):
-            spec["added_tokens"].append({"id": i, "content": rows[i].decode(), "single_word": False, "lstrip": False,
-                                         "rstrip": False, "normalized": False, "special": False})
-        else:
-            spec["model"]["vocab"]["".join(to_char[b] for b in rows[i])] = i
+        spec["model"]["vocab"]["".join(to_char[b] for b in rows[i])] = i
     tok.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8", newline="\n")
     return tok, dict(dups)
 
@@ -246,7 +245,7 @@ def dic(tmp_path_factory):
     rows = p1536_rows()
     forced_start = len(rows) + len(LEARNED)
     rows = rows + LEARNED + FORCED_ROWS + EXTRA
-    tok, dups = export(root / "table", rows, forced_start)
+    tok, dups = export(root / "table", rows)
     sha = sha256_bytes(tok.read_bytes())
     forced = {r: forced_start + k for k, r in enumerate(FORCED_ROWS)}
     vocab = len(rows)
@@ -262,10 +261,10 @@ def test_the_dictionary_has_indic3s_four_repeated_forced_rows(dic):
     repeated = {dic["forced"][r] for r in REPEATED_FORCED}
     assert repeated <= set(dic["dups"]) and len(dic["dups"]) > len(repeated)
     spec = json.loads(dic["tok"].read_text(encoding="utf-8"))
-    added = {t["id"]: t["content"] for t in spec["added_tokens"]}
-    assert not repeated & set(added)
-    assert {i for r, i in dic["forced"].items() if r not in REPEATED_FORCED} <= set(added)
-    assert added[dic["forced"][b" <PHONE>"]] == " <PHONE>"
+    assert not set(dic["forced"].values()) & {t["id"] for t in spec["added_tokens"]}  # form A: no forced added token
+    vocab_ids = set(spec["model"]["vocab"].values())
+    assert {i for r, i in dic["forced"].items() if r not in REPEATED_FORCED} <= vocab_ids and not repeated & vocab_ids
+    assert spec["model"]["vocab"]["Ġ<PHONE>"] == dic["forced"][b" <PHONE>"]
 
 
 def test_shards_score_the_repeated_forced_ids_over_the_stored_bytes(tmp_path, dic):
@@ -293,12 +292,27 @@ def test_team5_artifacts_stops_on_the_same_dictionary(tmp_path, dic):
             tok_sha=dic["sha"], table=tmp_path / "table.npz")
 
 
-def test_text_mode_refuses_when_hf_renumbers_the_added_forced_rows(tmp_path, dic):
-    """The HF tokenizer gives the added-only forced rows other ids than the JSON's, so it cannot encode text here."""
-    write_packs(tmp_path / "packs", TEXTS_PLAIN)
-    with pytest.raises(ValueError, match="other ids than the tokenizer.json"):
-        run(tmp_path / "out", "--packs", str(tmp_path / "packs"), config=dic["config"], tokenizer=dic["tok"],
-            tok_sha=dic["sha"], table=dic["table"])
+def test_text_mode_scores_with_hf_ids_that_equal_the_json(tmp_path, dic):
+    """Form A: the HF tokenizer's ids are the file's, so text mode runs. p1536's ignore_merges gives a word that is a
+    whole learned piece that piece's id (" monsoon"); a placeholder is split by the pre-tokenizer, so HF never gives a
+    forced id (only the production encoder does: score its shards). A pack where HF reaches no dictionary id still stops
+    (val_bpb's own guard). The old added-token form is in test_plain_byte_table.py."""
+    kw = dict(config=dic["config"], tokenizer=dic["tok"], tok_sha=dic["sha"], table=dic["table"])
+    reach = {pack: TEXTS_PLAIN[pack] for pack in ("en-dclm", "ind-kn-sangraha-v")}
+    write_packs(tmp_path / "packs", reach)
+    doc = run(tmp_path / "out", "--packs", str(tmp_path / "packs"), **kw)
+    assert doc["header"]["byte_table_format"] == "plain"
+    rows = doc["result"]["packs"]
+    assert {row["pack"] for row in rows} == set(reach)
+    assert all(math.isfinite(row["bpb"]) and row["bpb"] > 0 and row["ids_above_p1536"] > 0 for row in rows)
+    write_packs(tmp_path / "code", {"code-python": TEXTS_PLAIN["code-python"]})
+    with pytest.raises(SystemExit, match="code-python.jsonl: .* gave none above p1536's"):
+        run(tmp_path / "out2", "--packs", str(tmp_path / "code"), **kw)
+    art = val_bpb.plain_table_module().PlainTableArtifacts(
+        dic["tok"], dic["table"], expected_tokenizer_sha=dic["sha"], expected_vocab=len(dic["rows"]), pos_dim=POS)
+    assert art.hf_id_mismatches == []
+    ids = {t for texts in TEXTS_PLAIN.values() for text in texts for t in art.encode(text)}
+    assert dic["rows"].index(b" monsoon") in ids and not ids & set(dic["forced"].values())
 
 
 def test_a_bad_duplicate_list_stops_the_run(tmp_path, dic):

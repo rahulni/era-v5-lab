@@ -20,10 +20,12 @@ duplicate_rows.tsv equal to the repeats found in the table (no missing, extra or
 tokenizer.json or in duplicate_rows.tsv, never both, never neither; every tokenizer.json entry's bytes equal to its table
 row (ByteLevel pieces decoded as in Team 5's raw_vocab.py, an added token's text read literally and taking precedence).
 
-Ids come from the JSON, never from the Hugging Face tokenizer object: tokenizers (0.23.3) gives an added token whose id is
-not in the vocab the next free number after the vocab instead of its JSON id. In the final dictionary that is 8 of the 12
-forced rows (the 4 others repeat earlier rows and are not in the JSON), so encode() refuses text when that happens; score
-production-encoded shards instead. No value of the dictionary is fixed here: V, pos_dim and the tokenizer sha256 are given.
+Ids come from the JSON, never from the Hugging Face tokenizer object: tokenizers (0.23.3) gives an added token whose id
+is not in the vocab the next free number after the vocab instead of its JSON id. So TSAI's export writes every row, the
+forced rows included, as a vocab piece at its own id (G3 6 Dec 19:22, #1510 head d41713dc, form A: "Ġ<PHONE>"), and the
+HF ids equal the JSON's. A file in the old form (forced rows as added tokens) still loads; its renumbered added tokens
+are listed in hf_id_mismatches and encode() refuses text; score production-encoded shards instead. No value of the
+dictionary is fixed here: V, pos_dim and the tokenizer sha256 are given.
 
   python plain_byte_table.py --tokenizer tokenizer.json --table <dir> [--duplicate-rows <tsv>] \\
       --tokenizer-sha256 <sha> --vocab-size <V> --pos-dim <P>
