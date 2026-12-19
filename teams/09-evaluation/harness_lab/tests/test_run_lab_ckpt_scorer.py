@@ -38,6 +38,7 @@ STUB = textwrap.dedent('''
             return float(model(torch.ones(2, 4)).square().mean())
 
     SEEN = []   # (phase, deterministic algorithms on, torch threads), as the scorer sees them
+    CALLS = []  # check() and before_export(), in order
 
     class Scorer:
         name = "stub"
@@ -46,8 +47,14 @@ STUB = textwrap.dedent('''
             self.argv = argv
 
         def check(self, manifest):
+            CALLS.append("check")
             if "--refuse" in self.argv:
                 raise SystemExit(f"refused step {manifest['step']}")
+
+        def before_export(self):
+            CALLS.append(("before_export", len(SEEN)))   # SEEN is empty while no weights were read
+            if "--refuse-before-export" in self.argv:
+                raise SystemExit("refused before the export")
 
         def factory(self):
             torch.manual_seed(0)
@@ -67,6 +74,12 @@ STUB = textwrap.dedent('''
 
     def make(argv):
         return Scorer(argv)
+
+    class WithoutHook(Scorer):
+        before_export = None   # the hook is optional
+
+    def make_without_hook(argv):
+        return WithoutHook(argv)
 ''')
 
 
@@ -129,6 +142,41 @@ def test_a_scorer_can_refuse_a_checkpoint(store, tmp_path):
         rl.main(["--run-dir", str(store), "--scorer", "stub_scorer:make", "--out", str(tmp_path / "o.json"),
                  "--refuse"])
     assert not (tmp_path / "o.json").exists()
+
+
+# ---- before_export(): optional work that needs no weights (lm_eval_lab: the boundary-merge count, #2189) -------------
+
+def test_before_export_runs_after_check_and_before_any_weights_are_read(store, tmp_path):
+    import stub_scorer
+
+    assert rl.main(["--run-dir", str(store), "--step", "10", "--scorer", "stub_scorer:make",
+                    "--out", str(tmp_path / "o.json")]) == 0
+    assert stub_scorer.CALLS == ["check", ("before_export", 0)]       # once, after check(), before the export's probe
+    assert [phase for phase, *_ in stub_scorer.SEEN][-1] == "score"
+
+
+def test_a_scorer_can_stop_before_the_export(store, tmp_path, capsys):
+    import stub_scorer
+
+    with pytest.raises(SystemExit, match="refused before the export"):
+        rl.main(["--run-dir", str(store), "--step", "10", "--scorer", "stub_scorer:make",
+                 "--out", str(tmp_path / "o.json"), "--refuse-before-export"])
+    assert stub_scorer.CALLS == ["check", ("before_export", 0)] and stub_scorer.SEEN == []   # no export, no probe
+    assert not (tmp_path / "o.json").exists() and "export ok" not in capsys.readouterr().out
+
+
+def test_a_refused_check_skips_before_export(store, tmp_path):
+    import stub_scorer
+
+    with pytest.raises(SystemExit, match="refused step 10"):
+        rl.main(["--run-dir", str(store), "--step", "10", "--scorer", "stub_scorer:make",
+                 "--out", str(tmp_path / "o.json"), "--refuse", "--refuse-before-export"])
+    assert stub_scorer.CALLS == ["check"]
+
+
+def test_a_scorer_without_before_export_is_scored(store, tmp_path):
+    assert rl.main(["--run-dir", str(store), "--step", "10", "--scorer", "stub_scorer:make_without_hook",
+                    "--out", str(tmp_path / "o.json")]) == 0
 
 
 def test_a_half_written_commit_line_does_not_stop_scoring(store, tmp_path):
@@ -212,6 +260,17 @@ def test_team5_run_with_other_weights_is_refused(team5_run, tmp_path):
     with pytest.raises(SystemExit, match="differs from summary.json final_model_sha256"):
         rl.main(["--team5-run", str(team5_run), "--scorer", "stub_scorer:make", "--out", str(tmp_path / "o.json")])
     assert not (tmp_path / "o.json").exists()
+
+
+def test_team5_run_stops_before_export_before_checkpoint_pt_is_read(team5_run, tmp_path, capsys):
+    """Weights that would be refused are never read: before_export() stops the run first."""
+    summary = json.loads((team5_run / "summary.json").read_text(encoding="utf-8"))
+    summary["final_model_sha256"] = "0" * 64
+    (team5_run / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(SystemExit, match="refused before the export"):
+        rl.main(["--team5-run", str(team5_run), "--scorer", "stub_scorer:make", "--out", str(tmp_path / "o.json"),
+                 "--refuse-before-export"])
+    assert "load ok" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("status", ["INCOMPLETE_NOT_A_RESULT", "SMOKE"])

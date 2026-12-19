@@ -136,6 +136,16 @@ def test_the_counter_is_in_the_guard_counts():
     assert lm_eval_lab.lm_counts(native())["boundary_merges"] == 0
 
 
+def test_the_precount_lm_counts_what_scoring_counts_without_a_model():
+    """MergeCount (Team5Scorer's pre-count, before the export) tokenizes as LabLM does and runs no model."""
+    requests = reqs(MERGED + [MERGED[0]] + PAIRS + [("Q.", "\n")])
+    lm = native()
+    lm.loglikelihood(requests)
+    count = lm_eval_lab.MergeCount(MergingTokenizer())
+    assert count.loglikelihood(requests) == [(0.0, False)] * len(requests)
+    assert (count.boundary_merges, count.requests) == (lm.boundary_merges, lm.requests_scored) == (4, len(requests))
+
+
 # ---- FixedTokensLM: the GGUF scorer, and Team 12's vLLM scorer, which inherits its loglikelihood -----------------
 
 def gguf(cls=FixedTokensLM):

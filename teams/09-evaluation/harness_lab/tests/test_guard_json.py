@@ -92,8 +92,22 @@ def stand_in_evaluate_group(lm, group, spec, tm, limit=None):
         yield e, {"results": {e["task"]: {"acc,none": 0.3}}, "n": {e["task"]: {"effective": n, "original": n}}}
 
 
-def run_score(monkeypatch, tier="A"):
-    """A Team5Scorer of `tier` after score(), with lm-eval and the model replaced."""
+def groups_for(tier):
+    """The config groups of `tier`, cut down: mmlu and the 4 MILU tasks (freeze), arc_challenge (diagnostic)."""
+    seed = {"random": 0, "numpy": 0, "torch": 0, "fewshot": 0}
+    mmlu = {"task": "mmlu", "num_fewshot": 0, "limit": 10, "role": "freeze", "primary": "acc"}
+    arc = {"task": "arc_challenge", "num_fewshot": 0, "limit": 500, "role": "diagnostic", "primary": "acc_norm"}
+    groups = [{"name": "mini", "profile": "mini", "items": "limit", "seed": seed,
+               "tasks": {"A": [mmlu], "B": [arc], "AB": [mmlu, arc]}[tier]}]
+    if "freeze" in lm_eval_lab.TIER_ROLE[tier]:
+        groups.append({"name": "code_indic", "profile": "code_indic", "items": "spec", "seed": seed,
+                       "tasks": [{"task": t, "num_fewshot": 5, "role": "freeze", "primary": "acc"} for t in MILU]})
+    return groups
+
+
+def run_score(monkeypatch, tier="A", merge_count=None):
+    """A Team5Scorer of `tier` after score(), with lm-eval and the model replaced. `merge_count`: the pre-count and its
+    file, as before_export() leaves them (None: it did not run, as when score() is called alone)."""
     monkeypatch.setattr(lm_eval_lab, "LabLM", StandInLM)
     monkeypatch.setattr(lm_eval_lab, "start_token", lambda *args: 1)
     monkeypatch.setattr(lm_eval_lab, "task_manager",
@@ -104,14 +118,9 @@ def run_score(monkeypatch, tier="A"):
     s.m, s.art, s.rule, s.script_sha, s.unchecked = {"block_size": 512, "vocab_size": 131072}, None, "production", "0" * 64, []
     s.spec, s.spec_sha, s.task_dirs, s.setup_s = {}, "s" * 64, [], 0.0
     s.label = {"freeze": "freeze set (guard)", "diagnostic": "diagnostic"}
-    seed = {"random": 0, "numpy": 0, "torch": 0, "fewshot": 0}
-    s.groups = [{"name": "mini", "profile": "mini", "items": "limit", "seed": seed,
-                 "tasks": [{"task": "mmlu", "num_fewshot": 0, "limit": 10, "role": "freeze", "primary": "acc"}]},
-                {"name": "code_indic", "profile": "code_indic", "items": "spec", "seed": seed,
-                 "tasks": [{"task": t, "num_fewshot": 5, "role": "freeze", "primary": "acc"} for t in MILU]}]
-    if tier == "B":
-        s.groups = [{"name": "mini", "profile": "mini", "items": "limit", "seed": seed, "tasks": [
-            {"task": "arc_challenge", "num_fewshot": 0, "limit": 500, "role": "diagnostic", "primary": "acc_norm"}]}]
+    s.groups = groups_for(tier)
+    if merge_count is not None:
+        s.merge_count, s.merge_count_path = merge_count
     records = s.score(torch.nn.Linear(1, 1), "cpu")
     return s, records
 
@@ -156,6 +165,155 @@ def test_a_boundary_merge_in_tier_b_is_scored_and_counted(monkeypatch):
     s, records = run_score(monkeypatch, tier="B")
     assert records and s.guard_doc["guard"] is None
     assert s.guard_doc["counts"]["boundary_merges"] == 4 and s.guard_doc["groups"]["mini"]["boundary_merges"] == 4
+
+
+# ---- the pre-count: before_export(), which run_lab_ckpt.py calls after check() (#2189 notes 1, 2 and 4) -------------
+# A merge depends on the tokenizer, items, prompts and lm-eval, not on the checkpoint. before_export() counts them with a
+# model-free LM before run_lab_ckpt.py exports anything, and keeps the count in HF_HOME, keyed by those inputs, so
+# only the first checkpoint of a run pays for the count and a retry of a refused run stops without lm-eval.
+
+def counting_group(calls):
+    """evaluate_group as the pre-count sees it: lm-eval builds the requests and MergeCount counts them."""
+    def run(lm, group, spec, tm, limit=None, verb="scoring"):
+        calls.append((group["name"], verb))
+        for e in group["tasks"]:
+            lm.requests += ADDS[e["task"]][2]
+            lm.boundary_merges += ADDS[e["task"]][4]
+            yield e, None
+    return run
+
+
+def precount_scorer(monkeypatch, tmp_path, tier="A", **a):
+    """A Team5Scorer ready for check() and before_export(): no run manifest, lm-eval replaced, HF_HOME in tmp_path."""
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setattr(lm_eval_lab, "task_manager",
+                        lambda *args, **kw: SimpleNamespace(all_tasks=["mmlu", *MILU, "arc_challenge"]))
+    calls = []
+    monkeypatch.setattr(lm_eval_lab, "evaluate_group", counting_group(calls))
+    s = scorer()
+    s.a.tier, s.a.tokenizer_sha256, s.a.derived_from = tier, "e6b93a93" * 8, None
+    s.a.eval_config = HERE.parent / "eval_lab_v1.yaml"
+    vars(s.a).update(a)
+    s.art, s.run_manifest = SimpleNamespace(tokenizer=None), None
+    s.spec, s.spec_sha, s.script_sha, s.task_dirs = {}, "s" * 64, "0" * 64, []
+    s.groups = groups_for(tier)
+    return s, calls
+
+
+def count_files(tmp_path):
+    return sorted((tmp_path / "eval_lab_merge_counts").glob("*.json"))
+
+
+def test_the_count_stops_a_freeze_set_run_before_the_export(monkeypatch, tmp_path, capsys):
+    monkeypatch.setitem(ADDS, "milu_Tamil", (0, 5, 400, 100, 3))
+    s, calls = precount_scorer(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit, match="3 requests .* boundary .*counted before scoring"):
+        s.before_export()
+    assert calls == [("mini", "counting"), ("code_indic", "counting")]
+    assert "boundary merges before scoring: 3 of 3880 requests" in capsys.readouterr().out
+    (path,) = count_files(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["schema_version"] == "eval_lab_merge_count_v1"
+    assert (doc["boundary_merges"], doc["requests"], doc["groups"]) == (3, 3880, {"mini": 0, "code_indic": 3})
+
+
+def test_check_alone_never_builds_lm_eval_requests(monkeypatch, tmp_path):
+    """check() is the run-manifest check, and other tools and tests call it alone. The count reads the benchmark
+    datasets (and, without --offline, downloads them), so it runs only in before_export()."""
+    monkeypatch.setitem(ADDS, "milu_Tamil", (0, 5, 400, 100, 3))
+    s, calls = precount_scorer(monkeypatch, tmp_path)
+    s.check({"env": {}})
+    assert calls == [] and count_files(tmp_path) == [] and not hasattr(s, "merge_count")
+
+
+def test_a_retry_reads_the_count_and_stops_without_lm_eval(monkeypatch, tmp_path, capsys):
+    """Raghav's note 1: the watcher retries a failed score. The retry finds the count of the first attempt."""
+    monkeypatch.setitem(ADDS, "milu_Tamil", (0, 5, 400, 100, 3))
+    s, _ = precount_scorer(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit):
+        s.before_export()
+    again, calls = precount_scorer(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit, match="3 requests"):
+        again.before_export()
+    assert calls == [] and "read from" in capsys.readouterr().out
+
+
+def test_with_no_merge_the_next_checkpoint_reuses_the_count(monkeypatch, tmp_path):
+    s, calls = precount_scorer(monkeypatch, tmp_path)
+    s.before_export()
+    assert len(calls) == 2 and s.merge_count["boundary_merges"] == 0 and s.merge_count["requests"] == 3880
+    nxt, calls = precount_scorer(monkeypatch, tmp_path)
+    nxt.before_export()
+    assert calls == [] and nxt.merge_count == s.merge_count and len(count_files(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("change", [{"limit": 2}, {"tokenizer_sha256": "15468e66" * 8}, {"tier": "AB"}])
+def test_a_count_is_used_only_for_the_inputs_it_was_made_with(monkeypatch, tmp_path, change):
+    s, _ = precount_scorer(monkeypatch, tmp_path)
+    s.before_export()
+    other, calls = precount_scorer(monkeypatch, tmp_path, **change)
+    other.groups = groups_for(other.a.tier)
+    other.before_export()
+    assert calls and len(count_files(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("field", ["script_sha", "spec_sha"])
+def test_a_new_script_or_spec_counts_again(monkeypatch, tmp_path, field):
+    s, _ = precount_scorer(monkeypatch, tmp_path)
+    s.before_export()
+    other, calls = precount_scorer(monkeypatch, tmp_path)
+    setattr(other, field, "f" * 64)
+    other.before_export()
+    assert calls and len(count_files(tmp_path)) == 2
+
+
+def test_a_damaged_count_file_is_counted_again(monkeypatch, tmp_path):
+    s, _ = precount_scorer(monkeypatch, tmp_path)
+    s.before_export()
+    (path,) = count_files(tmp_path)
+    path.write_text("{not json", encoding="utf-8")
+    again, calls = precount_scorer(monkeypatch, tmp_path)
+    again.before_export()
+    assert calls and json.loads(path.read_text(encoding="utf-8"))["requests"] == 3880
+
+
+def test_tier_b_merges_are_counted_and_not_refused(monkeypatch, tmp_path):
+    monkeypatch.setitem(ADDS, "arc_challenge", (0, 0, 2000, 500, 4))
+    s, _ = precount_scorer(monkeypatch, tmp_path, tier="B")
+    s.before_export()
+    assert s.merge_count["boundary_merges"] == 4
+
+
+def test_an_ab_run_stops_on_a_merge_in_a_diagnostic_task(monkeypatch, tmp_path):
+    """Raghav's note 4: the count is per run, not per role, so a Tier AB run stops on a Tier B merge too (README)."""
+    monkeypatch.setitem(ADDS, "arc_challenge", (0, 0, 2000, 500, 4))
+    s, _ = precount_scorer(monkeypatch, tmp_path, tier="AB")
+    with pytest.raises(SystemExit, match="4 requests .*tier AB"):
+        s.before_export()
+
+
+def test_scoring_that_differs_from_the_precount_is_refused_and_the_count_removed(monkeypatch, tmp_path):
+    """The count file is a cache: if scoring counts other requests than it says, it is stale. A freeze-set run stops
+    and the file goes, so the next run counts again."""
+    path = tmp_path / "count.json"
+    path.write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit, match="differ from the count made before scoring"):
+        run_score(monkeypatch, merge_count=({"boundary_merges": 0, "requests": 3000}, path))
+    assert not path.exists()
+
+
+def test_tier_b_scoring_that_differs_from_the_precount_is_scored(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "count.json"
+    path.write_text("{}", encoding="utf-8")
+    s, records = run_score(monkeypatch, tier="B", merge_count=({"boundary_merges": 0, "requests": 1}, path))
+    assert records and not path.exists() and "differ from the count made before scoring" in capsys.readouterr().out
+
+
+def test_scoring_that_matches_the_precount_goes_on(monkeypatch, tmp_path):
+    path = tmp_path / "count.json"
+    path.write_text("{}", encoding="utf-8")
+    s, records = run_score(monkeypatch, merge_count=({"boundary_merges": 0, "requests": 3880}, path))
+    assert records and path.exists()
 
 
 # ---- write_result: the guard file next to the result ------------------------------------------------------------
