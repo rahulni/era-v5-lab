@@ -25,6 +25,9 @@ Scorers (``--scorer``):
                       this script does not know (a list of strings) and returns an object with:
                         name                  harness.name of its records, unless a record sets its own `harness`
                         check(manifest)       raise SystemExit if it cannot score this checkpoint (MANIFEST.json dict)
+                        before_export()       optional: work that needs no weights, after check() and before any
+                                              weights are read; raise SystemExit to stop (lm_eval_lab counts the
+                                              boundary merges of its requests here)
                         factory()             a fresh model on CPU with the checkpoint's keys (export_safetensors)
                         probe(model)          the probe loss export_safetensors compares with the saved bits
                         score(model, device)  a list of record fields per task and metric (task, metric, value, ...);
@@ -419,6 +422,9 @@ def main(argv=None) -> int:
               f"epoch {facts['checkpoint']['epoch']} ({pointer['path']})")
         print(f"model_revision (sha256 of MANIFEST.json): {facts['model_revision']}")
     scorer.check(facts["manifest"])
+    before_export = getattr(scorer, "before_export", None)
+    if before_export is not None:   # optional; it may stop the run before any weights are read
+        before_export()
 
     t_export = time.perf_counter()
     if team5:

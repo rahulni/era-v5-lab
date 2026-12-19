@@ -7,7 +7,10 @@ the jointly tokenized string, the sequence is left-truncated to the model's cont
 log-probability of the continuation tokens. Like Team 5's training windows (week2/data.py), every sequence starts with
 the BOS token <|begin_of_text|>. One change from HFLM (#2156): when the joint tokens do not start with the context's
 tokens, the tokenizer merged across the boundary and that tail is not the continuation's bytes, so the continuation's
-own tokens are scored and the request is counted ("boundary merges"). A freeze-set run with any is not scored.
+own tokens are scored and the request is counted ("boundary merges"). A freeze-set run with any is not scored. A merge
+depends on the tokenizer, items, prompts and lm-eval, not on the checkpoint, so before_export() counts them with a
+model-free LM (MergeCount); run_lab_ckpt.py calls it after check(), before any weights are read. The count is kept in HF_HOME, keyed by those inputs: only the first checkpoint of a
+run pays for it, and a retry of a refused run stops in seconds.
 
 Speed (course rule of 13 Nov: batched operations, no Python loop over tokens, no avoidable host-device syncs):
 - each distinct text is tokenized once, in one batched tokenizer call per request list;
@@ -46,7 +49,8 @@ the model's block, so cut from the left), and boundary merges (above). The v1 re
 load_jsonl.py drops unknown fields.
 
 Firewall (firewall/eval_firewall.md, section 3): with --offline it needs no network, reads only its inputs, never logs
-samples or prompts, and writes scores only. Token ids are cached in memory for one process and never written.
+samples or prompts, and writes scores only. Token ids are cached in memory for one process and never written. The one
+other file is the boundary-merge count in HF_HOME (the eval job's own cache, rule 4): counts and input hashes, no text.
 """
 from __future__ import annotations
 
@@ -81,6 +85,7 @@ TIER_ROLE = {"A": ("freeze",), "B": ("diagnostic",), "AB": ("freeze", "diagnosti
 GUARD_SCHEMA = "eval_lab_guard_v1"   # <result>.guard.json, written next to each result (Team5Scorer.write_result)
 LM_COUNTERS = ("encode_fallbacks", "truncated_requests", "requests_scored", "rows_scored",   # LabLM's, kept in it
                "boundary_merges")
+MERGE_COUNT_SCHEMA = "eval_lab_merge_count_v1"   # HF_HOME/eval_lab_merge_counts/<key>.json (Team5Scorer.check)
 
 
 def split_pair(context: str, continuation: str) -> tuple[str, str]:
@@ -99,6 +104,12 @@ def joint_tail(context_ids, joint_ids):
     if len(joint_ids) >= n and np.array_equal(np.asarray(joint_ids[:n]), np.asarray(context_ids)):
         return joint_ids[n:]
     return None
+
+
+def joint_tails(ids, pairs) -> list:
+    """joint_tail of each split (context, continuation) pair, from the token ids of every context and joint text. LabLM
+    (scoring) and MergeCount (the count before the export) both use it, so the two counts are the same rule."""
+    return [joint_tail(ids[c], ids[c + x]) for c, x in pairs]
 
 
 # The start of every scored sequence (--rule). production (TSAI, G9 3 Dec; the rule of val_bpb.py, #1379): the EOS of the frozen
@@ -195,7 +206,7 @@ class LabLM(LM):
     def loglikelihood(self, requests, disable_tqdm: bool = False):
         pairs = [split_pair(*req.args) for req in requests]
         self._encode_many([c for c, _ in pairs] + [c + x for c, x in pairs])
-        tails = [joint_tail(self._ids[c], self._ids[c + x]) for c, x in pairs]
+        tails = joint_tails(self._ids, pairs)
         merged = [x for (_, x), tail in zip(pairs, tails) if tail is None]
         self._encode_many(merged)          # only these continuations are encoded alone (encode_fallbacks as before)
         self.boundary_merges += len(merged)
@@ -274,6 +285,35 @@ class LabLM(LM):
         raise NotImplementedError("eval_lab_v1 scores log-likelihood tasks only (no generation)")
 
 
+class MergeCount(LM):
+    """The boundary-merge count before the export (Team5Scorer.check): lm-eval builds the same requests as for scoring,
+    and this LM tokenizes them as LabLM does (each distinct text once, one batched call per request list) and counts
+    the requests whose joint ids do not start with the context ids. No model: every request gets (0.0, False)."""
+
+    def __init__(self, tokenizer):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self._device = torch.device("cpu")
+        self.boundary_merges = 0
+        self.requests = 0
+        self._ids: dict[str, np.ndarray] = {"": np.zeros(0, dtype=np.int64)}
+
+    def loglikelihood(self, requests, disable_tqdm: bool = False):
+        pairs = [split_pair(*req.args) for req in requests]
+        new = [t for t in dict.fromkeys([c for c, _ in pairs] + [c + x for c, x in pairs]) if t not in self._ids]
+        for text, enc in zip(new, self.tokenizer.encode_batch(new, add_special_tokens=False)):
+            self._ids[text] = np.asarray(enc.ids, dtype=np.int64)
+        self.boundary_merges += sum(tail is None for tail in joint_tails(self._ids, pairs))
+        self.requests += len(pairs)
+        return [(0.0, False)] * len(pairs)
+
+    def loglikelihood_rolling(self, requests, disable_tqdm: bool = False):
+        raise NotImplementedError("eval_lab_v1 has no perplexity tasks")
+
+    def generate_until(self, requests, disable_tqdm: bool = False):
+        raise NotImplementedError("eval_lab_v1 scores log-likelihood tasks only (no generation)")
+
+
 # ---- lm-eval task groups ---------------------------------------------------------------------------------------------
 
 def _n_items(res, task):
@@ -321,8 +361,9 @@ def task_manager(paths, include_defaults: bool = True):
     return _TASK_MANAGERS[key]
 
 
-def evaluate_group(lm, group, spec, tm, limit=None):
-    """Yield (task entry, {"results", "n"}) for every task of one config group. Never logs samples or prompts."""
+def evaluate_group(lm, group, spec, tm, limit=None, verb="scoring"):
+    """Yield (task entry, {"results", "n"}) for every task of one config group. Never logs samples or prompts. `verb`
+    starts the progress lines ("counting" for the boundary-merge count before the export)."""
     import lm_eval
 
     s = group["seed"]
@@ -333,7 +374,7 @@ def evaluate_group(lm, group, spec, tm, limit=None):
         # Same as harness/run_eval_mini.py: one call per task, lm-eval's first-N items, the task's own 0-shot config.
         for e in group["tasks"]:
             n = min(limit, e["limit"]) if limit else e["limit"]
-            print(f"  scoring {e['task']} (limit {n})", flush=True)
+            print(f"  {verb} {e['task']} (limit {n})", flush=True)
             with without_env_report():
                 res = lm_eval.simple_evaluate(tasks=[e["task"]], num_fewshot=e["num_fewshot"] or None, limit=n,
                                               **common)
@@ -345,7 +386,7 @@ def evaluate_group(lm, group, spec, tm, limit=None):
             by_shot.setdefault(e["num_fewshot"], []).append(e)
         for shot, entries in by_shot.items():
             names = [e["task"] for e in entries]
-            print(f"  scoring {', '.join(names)} ({shot}-shot, spec items)", flush=True)
+            print(f"  {verb} {', '.join(names)} ({shot}-shot, spec items)", flush=True)
             samples = {t: spec["tasks"][t]["doc_ids"][:limit] if limit else spec["tasks"][t]["doc_ids"] for t in names}
             with without_env_report():
                 res = lm_eval.simple_evaluate(tasks=names, num_fewshot=shot, samples=samples, **common)
@@ -520,6 +561,31 @@ def lm_counts(lm) -> dict[str, int]:
     return {name: int(getattr(lm, name)) for name in LM_COUNTERS}
 
 
+def merge_count_dir() -> Path:
+    """HF_HOME/eval_lab_merge_counts, in the eval job's own cache (firewall rule 4). HF_HOME is read when called, after
+    --hf-home set it; without one, the Hugging Face default."""
+    home = os.environ.get("HF_HOME")
+    if not home:
+        from huggingface_hub import constants
+
+        home = constants.HF_HOME
+    return Path(home) / "eval_lab_merge_counts"
+
+
+def files_sha256(folder: Path) -> str:
+    """One sha256 over the relative path and LF bytes of every file under `folder`."""
+    h = hashlib.sha256()
+    for p in sorted(q for q in folder.rglob("*") if q.is_file() and "__pycache__" not in q.parts):
+        h.update(p.relative_to(folder).as_posix().encode("utf-8") + b"\0" + text_bytes(p) + b"\0")
+    return h.hexdigest()
+
+
+def merge_refusal(n: int, tier: str, when: str) -> str:
+    return (f"{n} requests merged across the context-continuation boundary in a freeze-set run (tier {tier}), {when}: "
+            "such a request is scored with the continuation's own tokens, not HFLM's joint tail that every recorded "
+            "freeze-set score used. Not scored.")
+
+
 class Team5Scorer:
     """The scorer contract of run_lab_ckpt.py (see its docstring) for a Team 5 LanguageModel."""
 
@@ -588,7 +654,8 @@ class Team5Scorer:
         store's run_id in team7_checkpoint, or the --derived-from run_id for a store made from that run's weights (Team
         10's post-training folders). In both, shared artifact fields and the sources of every Team 5 file this
         process loaded must match. Run-only artifacts are listed as unchecked. Without a run manifest.json, only Team 7's
-        env.tokenizer_sha is checked, and every record says the rest was not."""
+        env.tokenizer_sha is checked, and every record says the rest was not. It reads no benchmark data: the
+        boundary-merge count is before_export(), which run_lab_ckpt.py calls next."""
         run = manifest if "config" in manifest else self.run_manifest
         env = manifest.get("env") or {}
         saved = env.get("tokenizer_sha", "unknown")
@@ -640,6 +707,70 @@ class Team5Scorer:
         for note in self.unchecked:
             print(f"NOT CHECKED: {note}", flush=True)
 
+    def before_export(self) -> None:
+        """run_lab_ckpt.py's hook after check(), before any weights are read: the boundary-merge count."""
+        self.count_boundary_merges()
+
+    def lm_eval_tasks(self):
+        """lm-eval's task index of the config's task folders; stops if a task of this tier is not in it."""
+        tm = task_manager(self.task_dirs, include_defaults=False)
+        missing = [e["task"] for g in self.groups for e in g["tasks"] if e["task"] not in tm.all_tasks]
+        if missing:
+            raise SystemExit(f"lm-eval tasks not found under {[str(p) for p in self.task_dirs]}: {missing}")
+        return tm
+
+    def merge_count_inputs(self) -> dict:
+        """What the boundary merges of a run depend on (not the checkpoint): the key of the count file."""
+        a = self.a
+        return {"tokenizer_sha256": a.tokenizer_sha256, "spec_sha256": self.spec_sha,
+                "eval_config_sha256": hashlib.sha256(text_bytes(Path(a.eval_config))).hexdigest(),
+                "task_files_sha256": files_sha256(TASKS_DIR), "lm_eval": metadata.version("lm_eval"),
+                "script_sha256": self.script_sha, "tier": a.tier, "limit": a.limit}
+
+    def count_boundary_merges(self) -> None:
+        """The boundary merges of this run's requests, counted before the export (#2189, Raghav's notes 1 and 2): a
+        freeze-set run with any stops here, before a checkpoint is read or the GPU is used. The count does not depend
+        on the checkpoint, so it is kept in HF_HOME, keyed by its inputs. Later checkpoints of the run read it instead
+        of building lm-eval's requests again (28 s for Tier A and 47 s for Tier B on a laptop CPU), and a retry
+        of a refused run stops in seconds. score() compares it with the count it makes (a stale file is removed).
+        The count is per run, not per role, so a Tier AB run stops on a merge in a Tier B task too (note 4)."""
+        a, t0 = self.a, time.perf_counter()
+        inputs = self.merge_count_inputs()
+        key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+        path = merge_count_dir() / f"{key[:32]}.json"
+        try:
+            doc = json.loads(path.read_bytes())
+            if doc.get("schema_version") != MERGE_COUNT_SCHEMA or doc.get("inputs") != inputs:
+                doc = None
+        except (OSError, ValueError, AttributeError):   # no file yet, or one that is not a whole count
+            doc = None
+        if doc is not None:
+            source = f"read from {path}"
+        else:
+            tm = self.lm_eval_tasks()
+            lm, groups = MergeCount(self.art.tokenizer), {}
+            for g in self.groups:
+                before = lm.boundary_merges
+                for _ in evaluate_group(lm, g, self.spec, tm, a.limit, verb="counting"):
+                    pass
+                groups[g["name"]] = lm.boundary_merges - before
+            doc = {"schema_version": MERGE_COUNT_SCHEMA, "inputs": inputs, "requests": lm.requests,
+                   "boundary_merges": lm.boundary_merges, "groups": groups}
+            try:
+                atomic_write(path, (json.dumps(doc, indent=1) + "\n").encode("utf-8"))   # groups in config order
+                source = f"counted, kept in {path}"
+            except OSError as e:
+                source = f"counted, not kept ({e})"
+        self.merge_count, self.merge_count_path = doc, path
+        n = doc["boundary_merges"]
+        per_group = ", ".join(f"{name} {k}" for name, k in doc["groups"].items())
+        print(f"boundary merges before scoring: {n} of {doc['requests']} requests ({per_group}); {source}; "
+              f"{time.perf_counter() - t0:.1f} s", flush=True)
+        if n and "freeze" in TIER_ROLE[a.tier]:
+            raise SystemExit(merge_refusal(n, a.tier, "counted before scoring") + " Nothing was exported. A merge "
+                             "comes from the items, prompts, lm-eval or tokenizer, not the checkpoint: every retry "
+                             "and every checkpoint of this run stops the same way.")
+
     def factory(self):
         return build_model(self.m, self.art)
 
@@ -662,11 +793,8 @@ class Team5Scorer:
         print(f"stage values: block_size {self.m['block_size']} (model config), at most {a.max_batch_tokens:,} padded tokens "
               "per forward pass (a longer row gets a pass of its own)", flush=True)
         t0 = time.perf_counter()
-        tm = task_manager(self.task_dirs, include_defaults=False)
+        tm = self.lm_eval_tasks()
         index_s = time.perf_counter() - t0
-        missing = [e["task"] for g in self.groups for e in g["tasks"] if e["task"] not in tm.all_tasks]
-        if missing:
-            raise SystemExit(f"lm-eval tasks not found under {[str(p) for p in self.task_dirs]}: {missing}")
         records, groups = [], {}
         for g in self.groups:
             before = lm_counts(lm)
@@ -683,9 +811,17 @@ class Team5Scorer:
             # Freeze-set scores are compared across checkpoints, and every one recorded so far used HFLM's joint
             # tail. With p1536 no request of the 970 items (nor of Tier B's 1,500) merges across the boundary
             # (#2156). One that does means the items, prompts, lm-eval or tokenizer changed: stop, don't mix rules.
-            raise SystemExit(f"{lm.boundary_merges} requests merged across the context-continuation boundary in a "
-                             f"freeze-set run (tier {a.tier}): they were scored with the continuation's own tokens, "
-                             "not HFLM's joint tail that every recorded freeze-set score used. Not scored.")
+            # before_export() counts them before the export; this is the second line, for a score() without it.
+            raise SystemExit(merge_refusal(lm.boundary_merges, a.tier, "counted while scoring"))
+        pre = getattr(self, "merge_count", None)    # before_export()'s count; None when score() runs without it
+        if pre is not None and (pre["boundary_merges"], pre["requests"]) != (lm.boundary_merges, lm.requests_scored):
+            # The requests changed since the count file was made, so it is stale: remove it, and the next run counts.
+            self.merge_count_path.unlink(missing_ok=True)
+            why = (f"boundary merges {lm.boundary_merges} in {lm.requests_scored} requests differ from the count made "
+                   f"before scoring ({pre['boundary_merges']} in {pre['requests']}); {self.merge_count_path} removed")
+            if "freeze" in TIER_ROLE[a.tier]:
+                raise SystemExit(f"{why}. Not scored.")
+            print(f"WARNING: {why}", flush=True)
         # Stored by write_result as <result>.guard.json. Per group, encode_fallbacks counts only texts no earlier group
         # had encoded (LabLM encodes each distinct text once per process).
         self.guard_doc = {"schema_version": GUARD_SCHEMA, "tier": a.tier, "limit": a.limit,
