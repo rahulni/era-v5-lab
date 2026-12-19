@@ -91,7 +91,15 @@ python teams/09-evaluation/harness_lab/run_lab_ckpt.py --run-dir <remote_root>/<
   so the scorer scores the continuation's own tokens and counts the request. With p1536 there are none on the 2,470
   Tier A and B items; minibench's `latex_v1_env` has 152 of its 200 full requests. A run that scores the freeze set
   (Tier A or AB) with any boundary merge stops before writing a result: every freeze-set score recorded so far used
-  HFLM's tail. The minibench sidecar keeps the count as `boundary_merges` (native and GGUF) and names the rule as
+  HFLM's tail. The merges are counted before the export, from the tokenizer and lm-eval's requests with no model
+  (`before_export()`, which `run_lab_ckpt.py` calls after `check()`), so such a run stops before a checkpoint is read
+  or the GPU is used. `check()` alone reads no benchmark data. The count is per run, not per role:
+  a Tier AB run also stops on a merge in a Tier B task. A merge does not depend on the checkpoint, so the count is kept
+  in `HF_HOME/eval_lab_merge_counts/`, keyed by the tokenizer, spec, eval config, task files, lm-eval version, script,
+  tier and `--limit`. The first checkpoint of a run pays for it (Tier A 28 s, Tier B 47 s on a laptop CPU); the next
+  ones read it. A watcher retry of a refused run stops in seconds, and every checkpoint of that run is refused the same
+  way: the items, prompts, lm-eval or tokenizer must change, not the checkpoint. Scoring checks the count again, and a
+  run whose count differs from the file's removes the file (a freeze-set run also stops). The minibench sidecar keeps the count as `boundary_merges` (native and GGUF) and names the rule as
   `continuation_ids`; `minibench_compare.py` refuses to pair a sidecar from before this change with one from after.
 - **Speed** (course rule of 13 Nov): every distinct text is tokenized once in one batched call;
   requests with the same input tokens (the answer letters of one item) share one forward row; rows are length-sorted
