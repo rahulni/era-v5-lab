@@ -356,6 +356,25 @@ def test_a_document_of_forced_rows_alone_is_scored_from_the_production_ids(dic, 
     assert math.isfinite(mine["bpb"]) and mine["bpb"] > 0
 
 
+def test_the_independent_scorer_scores_a_repeated_id_as_its_first_id(dic, monkeypatch):
+    """#2055: the head gives a repeated id no logit, so the scorer maps each id to its first id before scoring. The
+    production ids (repeated forced ids among them), the same ids already mapped, and the shards give the same score."""
+    def first_only(text):
+        return [dic.dups.get(i, i) for i in dic.encoder.encode(text)]
+
+    assert {i for t in ALL_TEXTS for i in dic.encoder.encode(t)} & set(dic.dups)
+    assert not {i for t in ALL_TEXTS for i in first_only(t)} & set(dic.dups)
+    keys = ("nll_nats", "bpb", "scored_tokens", "raw_utf8_bytes")
+    production = independent(dic, monkeypatch, dic.heldout, encode=dic.encoder.encode)
+    mapped = independent(dic, monkeypatch, dic.heldout, encode=first_only)
+    assert math.isfinite(production["nll_nats"])
+    assert {k: production[k] for k in keys} == {k: mapped[k] for k in keys}
+    shards = by_shards(dic, monkeypatch)
+    assert (shards["scored_tokens"], shards["raw_utf8_bytes"]) == (production["scored_tokens"],
+                                                                   production["raw_utf8_bytes"])
+    assert shards["nll_nats"] == pytest.approx(production["nll_nats"], rel=1e-9)
+
+
 def test_verify_provenance_names_the_table_as_team5_does(dic, monkeypatch):
     import verify_bpb_scorer
 
