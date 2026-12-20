@@ -188,8 +188,13 @@ def load_model_config(path: Path) -> dict:
 
 def run_start_token(path: Path) -> int | None:
     """The start token of a run's held-out documents as its manifest.json records it (batch_source.start_token, #1865).
-    None: the run records none, and its documents start with BOS."""
-    source = json.loads(path.read_text(encoding="utf-8")).get("batch_source")
+    None: the run records none, and its documents start with BOS. Stops on a file that is not a run's manifest.json
+    (no "config", as load_model_config reads it): a plain model config has no batch_source to read (#2111, note 1)."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or "config" not in doc:
+        sys.exit(f"{path.name}: --reference-metrics needs the run's manifest.json as --model-config, not a model config: "
+                 "the run's start token is read from its batch_source (#1865)")
+    source = doc.get("batch_source")
     return source.get("start_token") if isinstance(source, dict) else None
 
 
@@ -707,7 +712,8 @@ def parse(argv=None):
     mode.add_argument("--jsonl", type=Path, help="heldout_v1.jsonl (reference mode; needs --sources)")
     ap.add_argument("--sources", type=Path, help="heldout_v1_sources.jsonl (reference mode)")
     ap.add_argument("--reference-metrics", type=Path, help="a run's metrics.jsonl to compare with (reference "
-                    "mode); not for a run whose --model-config records another start token than BOS")
+                    "mode); --model-config must be the run's manifest.json, and not of a run that records another "
+                    "start token than BOS")
     ap.add_argument("--reference-step", type=int, help="the step of the trainer's held-out row to compare with (needed with "
                     "--reference-metrics; no default)")
     ap.add_argument("--rule", choices=sorted(RULES), help="document start and end: production (default; one leading EOS, "
@@ -775,6 +781,7 @@ def parse(argv=None):
 
 def main(argv=None) -> int:
     a = parse(argv)
+    start = run_start_token(a.model_config) if a.reference_metrics else None  # first: it may stop on the file
     import torch
 
     t5 = Team5(a.repo)
@@ -786,7 +793,6 @@ def main(argv=None) -> int:
         sys.exit(f"{a.model_config.name}: a kas_v2 model of {vocab:,} ids needs the run's unigram counts for that "
                  "vocabulary: set model.kas_prior (path, sha256, tokenizer_sha256)")
     art = load_artifacts(t5, a, m)
-    start = run_start_token(a.model_config) if a.reference_metrics else None
     if start is not None and start != art.bos_id:
         sys.exit(f"{a.model_config.name}: the run's held-out documents start with id {start} (batch_source.start_token), "
                  f"not BOS ({art.bos_id}) as under the lab rule, so --reference-metrics would compare different inputs. "

@@ -51,8 +51,8 @@ From the repo root:
 ```bash
 S=teams/09-evaluation/val_bpb
 # --rule production is the default (TSAI, 3 Dec). Every result in results/ before 2026-12-04 (and #1296's T2) used
-# the lab rule: add --rule lab to reproduce one. The reference check (--reference-metrics) uses the lab rule, and
-# stops on a run that records another start token (#1865).
+# the lab rule: add --rule lab to reproduce one. The reference check (--reference-metrics) uses the lab rule, needs
+# the run's manifest.json as --model-config, and stops on a run that records another start token (#1865).
 # held-out parts of the 38 sample packs: check, score, and measure the NFC effect
 python $S/verify_heldout.py heldout_v0 --manifest teams/01-data-a/jobs/2026-11-02-tokenizer-sample-v0-clean/tokenizer_sample_v0_manifest.json
 python $S/val_bpb.py --packs heldout_v0 --model-config manifest.json --tokenizer tokenizer.json \
