@@ -43,13 +43,20 @@ with three details that decide whether the numbers match:
 UTF-8 bytes on the 1,059 held-out documents) and on the bpb to 2e-09 relative. The residual is float32
 summation order over ~550k terms, so the honest tolerance is **1e-6 relative**, not 1e-9.
 
+**Exit code.** 0 when the run passes Gate A: the pooled bpb within --pooled-tol (0.001), each of the three groups
+within --group-tol (0.002), the same step and the same weights as the trainer's. 1 otherwise; `match` in the result
+file is the same verdict. The relative difference against --tol is recorded (`relative_match`) and printed, but it does
+not decide the exit code: on real weights, scored on another machine, it is above 1e-6 while the Gate A limits pass
+(dry run 2 step 1,221: pooled 8.1e-05, #2111). All three tolerances are required flags, with no default.
+
 Usage
 -----
-    python verify_bpb_scorer.py --run /tmp/ckptdata/out3 [--tol 1e-6]
+    python verify_bpb_scorer.py --run /tmp/ckptdata/out3 --pooled-tol 0.001 --group-tol 0.002 --tol 1e-6
 
     # the final dictionary (#1510): a plain byte table folder, read by Team 5's Artifacts (#1528), with production ids
     python verify_bpb_scorer.py --run <run> --config <config> --tokenizer <tokenizer.json> --table <byte table folder> \\
-        --duplicate-rows <duplicate_rows.tsv> --pos-dim <the model's ke_max_pos> --shards <production shards>
+        --duplicate-rows <duplicate_rows.tsv> --pos-dim <the model's ke_max_pos> --shards <production shards> \\
+        --pooled-tol 0.001 --group-tol 0.002 --tol 1e-6
 """
 from __future__ import annotations
 
@@ -362,10 +369,13 @@ def main():
     ap.add_argument("--run", type=Path, required=True, help="the trainer's output folder")
     ap.add_argument("--heldout", type=Path, default=TEAM5 / "heldout_v1/data/heldout_v1.jsonl")
     ap.add_argument("--sources", type=Path, default=TEAM5 / "heldout_v1/data/heldout_v1_sources.jsonl")
-    ap.add_argument("--group-tol", type=float, default=0.002, help="Gate A per-group tolerance")
-    ap.add_argument("--pooled-tol", type=float, default=0.001, help="Gate A pooled tolerance")
-    ap.add_argument("--tol", type=float, default=1e-6,
-                    help="relative tolerance; 1e-6 is right for float32 sums over ~550k tokens")
+    ap.add_argument("--group-tol", type=float, required=True,
+                    help="Gate A: |bpb difference| allowed for each group (0.002); no default")
+    ap.add_argument("--pooled-tol", type=float, required=True,
+                    help="Gate A: |bpb difference| allowed for the pooled bpb (0.001); no default")
+    ap.add_argument("--tol", type=float, required=True,
+                    help="relative tolerance, recorded and printed, not in the exit code; 1e-6 is right for float32 sums "
+                         "over ~550k tokens on one machine (the CPU short-run proof); no default")
     ap.add_argument("--config", type=Path, required=True, help="the config the run used")
     ap.add_argument("--tokenizer", type=Path, required=True)
     ap.add_argument("--table", type=Path, required=True,
@@ -422,8 +432,10 @@ def main():
                            shard_tokenizer_sha256=args.shard_tokenizer_sha256, start_id=start_id)
 
     trainer_bpb = trainer["val/bpb"]
-    rel = abs(trainer_bpb - mine["bpb"]) / abs(trainer_bpb)
-    ok = rel <= args.tol
+    pooled = abs(trainer_bpb - mine["bpb"])
+    rel = pooled / abs(trainer_bpb)
+    rel_ok = rel <= args.tol  # recorded, not in the exit code
+    pooled_ok = pooled <= args.pooled_tol  # a NaN on either side fails both
 
     result = {
         "what": "held-out bpb on the same checkpoint: trainer evaluate() vs an independent implementation",
@@ -439,7 +451,8 @@ def main():
         "start_token_from": start_from,
         "relative_difference": rel,
         "tolerance": args.tol,
-        "match": bool(ok),
+        "relative_match": bool(rel_ok),
+        "match": bool(pooled_ok),  # the Gate A verdict, completed below
     }
 
     # --- TSAI point 1: compare by group, which is what Gate A asks for ---
@@ -462,8 +475,9 @@ def main():
                          "tolerance": args.group_tol, "match": ok_g}
     result["groups"] = group_rows
     result["groups_match"] = bool(groups_ok)
-    result["pooled_abs_difference"] = abs(trainer_bpb - mine["bpb"])
+    result["pooled_abs_difference"] = pooled
     result["pooled_tolerance"] = args.pooled_tol
+    result["pooled_match"] = bool(pooled_ok)
 
     # --- TSAI point 2: same checkpoint, and the step must agree ---
     result["checkpoint"] = {
@@ -484,6 +498,8 @@ def main():
     if not result["checkpoint"]["step_match"]:
         result["match"] = False
         print(f"FAIL: checkpoint step {mine['checkpoint_step']} != trainer step {trainer.get('step')}")
+    # Gate A: pooled, every group, the same step and weights. The relative --tol is not part of it (#2111, note 2)
+    result["match"] = passed = bool(result["match"] and groups_ok)
 
     # --- TSAI point 3: NFC audit of the stored text ---
     result["nfc"] = {"documents": mine["documents"],
@@ -522,7 +538,8 @@ def main():
     print(f"document start token     {mine['start_token']}  ({start_from})")
     print(f"trainer evaluate()   bpb {trainer_bpb:.12f}")
     print(f"independent scorer   bpb {mine['bpb']:.12f}")
-    print(f"pooled difference        {result['pooled_abs_difference']:.3e}  tol {args.pooled_tol:g}")
+    print(f"pooled difference        {pooled:.3e}  tol {args.pooled_tol:g}  {'PASS' if pooled_ok else 'FAIL'}")
+    print(f"relative difference      {rel:.3e}  tol {args.tol:g}  {'within' if rel_ok else 'over'} (recorded only)")
     print()
     print(f"{'group':34s} {'trainer':>16s} {'independent':>16s}  diff")
     for k, v in group_rows.items():
@@ -537,8 +554,8 @@ def main():
           f"{'MATCH' if result['checkpoint'].get('weights_match') else 'DIFFERENT'}")
     print(f"NFC: {mine['documents']} documents, {mine['documents_not_nfc']} not NFC")
     print(f"wrote {out}")
-    return 0 if (ok and groups_ok and result["checkpoint"]["step_match"]
-                  and result["checkpoint"].get("weights_match")) else 1
+    print(f"Gate A: {'PASS' if passed else 'FAIL'}")
+    return 0 if passed else 1
 
 
 def _added_token_ids(tokenizer_path):
