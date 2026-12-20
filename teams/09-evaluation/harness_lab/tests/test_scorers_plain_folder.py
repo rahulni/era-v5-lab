@@ -17,7 +17,8 @@ is not an arm file) are replaced.
   by Team 5's table_file_sha256 and keeps local paths out of the command. A forced row that is a vocab piece and not an
   added token (indic3: the string <EMAIL> is the learned piece 915243, and its forced row has no entry) is not scored
   from the tokenizer.json, and is scored from the production encoder's ids (TSAI's follow-up on #1514). Gate A starts
-  the documents with the start token the run's manifest.json records (#1865).
+  the documents with the start token the run's manifest.json records (#1865). Its exit code follows the Gate A limits
+  (pooled and per group), not the relative --tol, and the three limits are required flags (#2111, note 2).
 - in_run_eval/lab_factory.py: the dictionary from the environment.
 
 CPU only, about a minute.
@@ -405,6 +406,9 @@ def gate_a_files(tmp_path, dic, monkeypatch):
     return heldout, sources, ids_jsonl
 
 
+GATE_A_LIMITS = ["--pooled-tol", "0.001", "--group-tol", "0.002", "--tol", "1e-6"]  # required flags, no default
+
+
 def gate_a_run(tmp_path, dic, heldout, sources, metrics, model_sha):
     """The trainer's run folder, without a manifest.json, and the command line that checks it."""
     import shutil
@@ -418,7 +422,7 @@ def gate_a_run(tmp_path, dic, heldout, sources, metrics, model_sha):
         "verify_bpb_scorer.py", "--run", str(run_dir), "--config", str(dic.config),
         "--tokenizer", str(dic.tok), "--table", str(dic.table),
         "--duplicate-rows", str(dic.duplicates), "--pos-dim", str(POS),
-        "--heldout", str(heldout), "--sources", str(sources),
+        "--heldout", str(heldout), "--sources", str(sources), *GATE_A_LIMITS,
     ]
 
 
@@ -471,6 +475,63 @@ def test_verify_cli_accepts_shards_and_ids_for_gate_a(tmp_path, dic, monkeypatch
     expected_ids = "<ids.jsonl>" if str(ids_jsonl).startswith("/") else "<value>"
     assert f"--ids {expected_ids}" in proof_i["provenance"]["command"]
     assert str(tmp_path) not in proof_i["provenance"]["command"]
+
+
+# Gate A's exit code (#2111, Raghav's note 2): 0 only when the pooled bpb is within --pooled-tol, every group within
+# --group-tol, and the step and the weights are the same. The relative --tol (1e-6, for the CPU short-run proof) is
+# recorded, not part of the exit code. The three limits are required flags with no default.
+
+def test_gate_a_exit_code_follows_the_gate_a_limits_not_the_relative_tol(tmp_path, dic, monkeypatch):
+    import verify_bpb_scorer
+
+    heldout, sources, _ = gate_a_files(tmp_path, dic, monkeypatch)
+    ref = verify_bpb_scorer.independent_bpb(
+        dic.checkpoint, heldout, sources, block_size=TINY["block_size"], config_path="tiny",
+        tokenizer_path=dic.tok, table_path=dic.table, duplicate_rows=dic.duplicates, pos_dim=POS,
+        encode=dic.encoder.encode)
+    row = {"step": 0, "val/bpb": ref["bpb"], "val/nll_nats": ref["nll_nats"], "val/utf8_bytes": ref["raw_utf8_bytes"],
+           "val/scored_tokens": ref["scored_tokens"], **ref["groups"]}
+    run_dir, argv = gate_a_run(tmp_path, dic, heldout, sources, row, ref["final_model_sha256"])
+    # scored once: every call below gets the same independent result, so only the trainer's row changes
+    monkeypatch.setattr(verify_bpb_scorer, "independent_bpb", lambda *args, **kwargs: ref)
+    out = tmp_path / "proof.json"
+    monkeypatch.setattr(sys, "argv", [*argv, "--out", str(out)])
+
+    def check(**changes):
+        (run_dir / "metrics.jsonl").write_text(json.dumps({**row, **changes}) + "\n", encoding="utf-8")
+        return verify_bpb_scorer.main(), json.loads(out.read_text(encoding="utf-8"))
+
+    code, proof = check()
+    assert code == 0 and proof["match"] is True
+    assert proof["pooled_match"] is True and proof["groups_match"] is True and proof["relative_match"] is True
+
+    # inside the pooled ±0.001, far above the relative 1e-6 (dry run 2 step 1,221 was 8.1e-05): Gate A passes
+    code, proof = check(**{"val/bpb": ref["bpb"] + 5e-4})
+    assert code == 0 and proof["match"] is True and proof["pooled_match"] is True
+    assert proof["relative_match"] is False and proof["relative_difference"] > proof["tolerance"]
+
+    code, proof = check(**{"val/bpb": ref["bpb"] + 0.0015})  # over the pooled ±0.001
+    assert code == 1 and proof["match"] is False and proof["pooled_match"] is False and proof["groups_match"] is True
+
+    code, proof = check(**{"val/groups/code_bpb": row["val/groups/code_bpb"] + 0.0025})  # one group over ±0.002
+    assert code == 1 and proof["match"] is False and proof["groups"]["val/groups/code_bpb"]["match"] is False
+    assert proof["pooled_match"] is True
+
+    code, proof = check(**{"val/bpb": float("nan")})  # a broken row fails, it does not pass
+    assert code == 1 and proof["match"] is False and proof["pooled_match"] is False
+
+
+@pytest.mark.parametrize("flag", GATE_A_LIMITS[::2])
+def test_gate_a_needs_all_three_limits(monkeypatch, capsys, flag):
+    import verify_bpb_scorer
+
+    limits = dict(zip(GATE_A_LIMITS[::2], GATE_A_LIMITS[1::2]))
+    del limits[flag]
+    monkeypatch.setattr(sys, "argv", ["verify_bpb_scorer.py", "--run", "run", "--config", "c", "--tokenizer", "t",
+                                      "--table", "x", *(part for pair in limits.items() for part in pair)])
+    with pytest.raises(SystemExit) as stop:  # argparse stops before any file is read
+        verify_bpb_scorer.main()
+    assert stop.value.code == 2 and f"required: {flag}" in capsys.readouterr().err
 
 
 # The start token (#1865): a --mixture-config run starts its held-out documents with the loader's start token and records

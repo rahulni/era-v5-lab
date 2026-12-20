@@ -124,12 +124,14 @@ def write_shards(root: Path, art, raw_extra=0, n_bytes_extra=0, texts_by_pack=No
         (root / f"{sid}.json").write_text(json.dumps(m), encoding="utf-8")
 
 
-def run(tmp_path, art, monkeypatch, *args, weights=("--random-init",), manifest=None):
+def run(tmp_path, art, monkeypatch, *args, weights=("--random-init",), manifest=None, plain_config=False):
     # --max-batch-tokens has no default; 64 here (a test's own value). Put it first so the recorded
     # command prefix stays stable under TSAI's required-flag change and under #1518's rebase.
-    # manifest: more fields of the run's manifest.json, which --model-config reads.
+    # manifest: more fields of the run's manifest.json, which --model-config reads. plain_config: a model config that is
+    # not a run's manifest.json ({"model": ...}, no "config").
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"config": {"model": TINY}, **(manifest or {})}), encoding="utf-8")
+    doc = {"model": TINY} if plain_config else {"config": {"model": TINY}, **(manifest or {})}
+    config.write_text(json.dumps(doc), encoding="utf-8")
     monkeypatch.setattr(val_bpb, "load_artifacts", lambda t5, a, m: art)
     out = tmp_path / f"out{len(list(tmp_path.glob('out*')))}"
     budget = [] if any(a == "--max-batch-tokens" for a in args) else ["--max-batch-tokens", "64"]
@@ -408,13 +410,26 @@ def test_reference_mode_needs_the_lab_rule(tmp_path, art, monkeypatch, capsys):
     assert "uses the lab rule" in capsys.readouterr().err
 
 
-def reference_run(tmp_path, art, monkeypatch, batch_source):
+def reference_run(tmp_path, art, monkeypatch, batch_source, plain_config=False):
     jsonl, sources = write_mini_heldout(tmp_path)
     metrics = tmp_path / "metrics.jsonl"
     metrics.write_text(json.dumps({"step": 1, "val/bpb": 1.0, "val/scored_tokens": 1, "val/utf8_bytes": 1}) + "\n",
                        encoding="utf-8")
     return run(tmp_path, art, monkeypatch, "--jsonl", str(jsonl), "--sources", str(sources), "--reference-metrics",
-               str(metrics), "--reference-step", "1", manifest={"batch_source": batch_source})
+               str(metrics), "--reference-step", "1", manifest={"batch_source": batch_source}, plain_config=plain_config)
+
+
+def test_reference_mode_needs_the_runs_manifest_json(tmp_path, art, monkeypatch):
+    # #2111 note 1: the start-token stop reads batch_source from the run's manifest.json. A plain model config has none,
+    # so a --mixture-config run would be compared with documents that start with BOS, and nothing would say so.
+    with pytest.raises(SystemExit, match="needs the run's manifest.json"):
+        reference_run(tmp_path, art, monkeypatch, None, plain_config=True)
+
+
+def test_a_plain_model_config_is_still_scored_without_a_reference(tmp_path, art, monkeypatch):
+    jsonl, sources = write_mini_heldout(tmp_path)
+    doc = run(tmp_path, art, monkeypatch, "--jsonl", str(jsonl), "--sources", str(sources), plain_config=True)
+    assert doc["result"]["all"]["bpb"] > 0
 
 
 def test_reference_mode_stops_on_a_run_with_another_start_token(tmp_path, art, monkeypatch):
