@@ -18,6 +18,8 @@ is not an arm file) are replaced.
   added token (indic3: the string <EMAIL> is the learned piece 915243, and its forced row has no entry) is not scored
   from the tokenizer.json, and is scored from the production encoder's ids (TSAI's follow-up on #1514).
 - in_run_eval/lab_factory.py: the dictionary from the environment.
+- A repeated id (#2055): verify_bpb_scorer.py and lab_factory.py score it as its first id, from the held-out text and
+  from the shards; lab_factory.py puts the first-id table on the device once, not on every batch.
 
 CPU only, about a minute.
 
@@ -481,6 +483,63 @@ def test_lab_factory_reads_the_dictionary_from_the_environment(dic, monkeypatch)
     monkeypatch.setenv("POS_DIM", str(POS + 8))
     with pytest.raises(SystemExit, match=f"POS_DIM {POS + 8} differs from the model config's ke_max_pos {POS}"):
         lab_factory.score_fn_for("random-init", "cpu")
+
+
+def lab_factory_score(d, monkeypatch, device="cpu"):
+    """lab_factory's score function for the small dictionary, untrained."""
+    import lab_factory
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for key, value in {"MODEL_CONFIG": d.config, "TOKENIZER": d.tok, "TOKENIZER_SHA256": d.sha,
+                       "BYTE_TABLE": d.table, "DUPLICATE_ROWS": d.duplicates, "POS_DIM": POS}.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.delenv("WEIGHTS_SHA256", raising=False)
+    return lab_factory.score_fn_for("random-init", device)
+
+
+def test_lab_factory_scores_a_repeated_id_as_its_first_id(dic, monkeypatch):
+    """#2055: the head gives a repeated id no logit, so lab_factory maps inputs and targets to their first ids, as
+    evaluate() does. The production ids and the same ids already mapped give the same scores, bit for bit."""
+    def first_only(rows):
+        return [[dic.dups.get(i, i) for i in row] for row in rows]
+
+    r = [dic.forced[raw] for raw in REPEATED_FORCED]
+    inp = [[1, r[0], 3, r[1]], [r[2], 5, r[3], 7]]
+    tgt = [[r[0], 3, r[1], 9], [5, r[3], 7, r[2]]]
+    assert set(r) <= set(dic.dups) and not {i for row in first_only(inp + tgt) for i in row} & set(dic.dups)
+    valid = torch.ones(2, 4, dtype=torch.bool).numpy()
+    valid[1, 3] = False
+    score = lab_factory_score(dic, monkeypatch)
+    production = score(torch.tensor(inp).numpy(), torch.tensor(tgt).numpy(), valid)
+    mapped = score(torch.tensor(first_only(inp)).numpy(), torch.tensor(first_only(tgt)).numpy(), valid)
+    assert (production == mapped).all()
+    assert (production[~valid] == 0).all() and all(math.isfinite(x) for x in production[valid])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="no CUDA device"))])
+def test_lab_factory_puts_the_first_id_table_on_the_device_once(dic, monkeypatch, device):
+    """The first-id table (about 10 MB on the final dictionary) goes to the device when the score function is built.
+    Every batch then hands Team 5's to_first_ids the same device tensor, which it uses without a copy."""
+    import week2.repeated_ids as repeated_ids
+
+    real, tables = repeated_ids.to_first_ids, []
+
+    def spy(ids, first):
+        tables.append(first)
+        return real(ids, first)
+
+    monkeypatch.setattr(repeated_ids, "to_first_ids", spy)  # lab_factory imports it when the score function is built
+    score = lab_factory_score(dic, monkeypatch, device)
+    r = [dic.forced[raw] for raw in REPEATED_FORCED]
+    inp, tgt = torch.tensor([[1, r[0], 3, r[1]]]).numpy(), torch.tensor([[r[0], 3, r[1], r[2]]]).numpy()
+    valid = torch.ones(1, 4, dtype=torch.bool).numpy()
+    assert (score(inp, tgt, valid) == score(inp, tgt, valid)).all()
+    assert len(tables) == 4  # inputs and targets, in each of the two calls
+    table = tables[0]
+    assert all(t is table for t in tables)
+    assert isinstance(table, torch.Tensor) and table.dtype == torch.long and table.device.type == device
+    assert all(int(table[later]) == first for later, first in dic.dups.items())
 
 
 # ---- V8-PA-003: the verified shard record is the authority for identity and the byte denominator ----------------

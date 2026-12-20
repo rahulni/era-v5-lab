@@ -48,6 +48,8 @@ def score_fn_for(checkpoint, device):
     amp, precision = V.autocast_for(device)
     # An id whose bytes repeat a lower id's is scored as that id, as evaluate() does (#2055).
     first_ids = getattr(art, "first_ids", None)
+    if first_ids is not None:  # on the device once, not on every batch (about 10 MB on the final dictionary)
+        first_ids = torch.as_tensor(first_ids, dtype=torch.long, device=device)
     print(f"lab_factory: block_size {m['block_size']}, {precision}, {weights}", file=sys.stderr)
 
     @torch.no_grad()
